@@ -7,81 +7,137 @@
           default-src 'self';
           script-src  'self' 'unsafe-inline' https://cdn.jsdelivr.net;
           style-src   'self' 'unsafe-inline';
-          connect-src ws://localhost:7734;
+          connect-src ws://127.0.0.1:7734;
           img-src     'self' data: blob:;
           font-src    'self' data:;
         ">
   <title>CAINE — Mission Control</title>
   <style>
+    /* ── 1990s VGA / Windows 95 palette ─────────────────────────── */
     :root {
-      --bg:      #080810;
-      --panel:   #0e0e1a;
-      --border:  #1c1c2e;
-      --text:    #b0b0c8;
-      --dim:     #484860;
-      --accent:  #4169e1;
-      --green:   #3cb371;
-      --red:     #ff4040;
-      --orange:  #ff8c00;
-      --purple:  #da70d6;
-      --sky:     #4682b4;
-      --font:    'Courier New', monospace;
+      --bg:        #0a0a0a;
+      --panel:     #000080;        /* classic Win95 navy */
+      --panel-bg:  #0d0d0d;        /* inner panel fill — slightly off-black */
+      --border-lt: #ffffff;        /* 3-D raise: light edge */
+      --border-dk: #505050;        /* 3-D raise: dark edge */
+      --border-sh: #808080;        /* shadow edge */
+      --title-bg:  #000080;
+      --title-fg:  #ffffff;
+      --text:      #33ff33;        /* phosphor green — bright */
+      --text-dim:  #22cc22;        /* secondary text — still clearly readable */
+      --accent:    #00ffff;        /* cyan */
+      --green:     #33ff33;
+      --red:       #ff4040;
+      --orange:    #ffaa00;
+      --yellow:    #ffff55;
+      --purple:    #ff55ff;
+      --sky:       #55aaff;
+      --font:      'Courier New', 'Lucida Console', monospace;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 11px; }
 
-    /* ── Header ─────────────────────────────────────────────────── */
+    /* ── Reset ───────────────────────────────────────────────────── */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 16px;
+      image-rendering: pixelated;
+    }
+
+    /* ── CRT scanline overlay ────────────────────────────────────── */
+    body::after {
+      content: '';
+      position: fixed; inset: 0;
+      pointer-events: none; z-index: 9999;
+      background: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 2px,
+        rgba(0,0,0,0.18) 2px,
+        rgba(0,0,0,0.18) 3px
+      );
+    }
+
+    /* ── Header bar (Win95 title bar style) ──────────────────────── */
     #hdr {
-      height: 30px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      display: flex; align-items: center; gap: 12px; padding: 0 12px;
+      height: 28px;
+      background: linear-gradient(to right, #000080 0%, #1084d0 100%);
+      border-bottom: 2px solid var(--border-lt);
+      display: flex; align-items: center; gap: 10px; padding: 0 8px;
       flex-shrink: 0;
     }
-    #hdr .logo { font-size: 13px; font-weight: bold; color: var(--accent); letter-spacing: 3px; }
-    #ws-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); flex-shrink: 0; }
-    #ws-dot.on { background: var(--green); }
-    #ws-lbl { font-size: 9px; color: var(--dim); }
-    #sim-t  { margin-left: auto; color: var(--dim); font-size: 10px; }
+    #hdr .logo {
+      font-size: 15px; font-weight: bold; color: #ffffff;
+      letter-spacing: 4px; text-shadow: 1px 1px 0 #000;
+    }
+    /* Win95 blinking WS indicator */
+    #ws-dot {
+      width: 10px; height: 10px;
+      background: var(--red);
+      border-top: 2px solid #ff8080; border-left: 2px solid #ff8080;
+      border-right: 2px solid #800000; border-bottom: 2px solid #800000;
+      flex-shrink: 0;
+    }
+    #ws-dot.on {
+      background: var(--green);
+      border-top-color: #80ff80; border-left-color: #80ff80;
+      border-right-color: #008000; border-bottom-color: #008000;
+      animation: blink-led 2s step-end infinite;
+    }
+    @keyframes blink-led { 50% { opacity: 0.4; } }
+    #ws-lbl { font-size: 16px; color: #c0c0c0; }
+    #sim-t  { margin-left: auto; color: #ffff00; font-size: 17px; font-weight: bold; text-shadow: 0 0 6px #ffff00; }
 
-    /* ── Main layout (flex column) ────────────────────────────────── */
-    #main { display: flex; flex-direction: column; height: calc(100vh - 30px); padding: 2px; gap: 0; }
-
-    /* Top strip: three columns + drag dividers */
+    /* ── Main layout ─────────────────────────────────────────────── */
+    #main { display: flex; flex-direction: column; height: calc(100vh - 28px); padding: 3px; gap: 0; background: #000; }
     #top-strip { display: flex; flex-direction: row; flex: 1 1 auto; min-height: 0; }
-
     #col-brain  { flex: 0 0 42%; min-width: 100px; display: flex; flex-direction: column; }
-    #col-center { flex: 0 0 29%; min-width: 80px;  display: flex; flex-direction: column; gap: 2px; }
-    #col-right  { flex: 1 1 auto; min-width: 80px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+    #col-center { flex: 0 0 29%; min-width: 80px;  display: flex; flex-direction: column; gap: 3px; }
+    #col-right  { flex: 1 1 auto; min-width: 80px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
 
-    /* Drag handles */
-    .col-div { flex: 0 0 3px; cursor: col-resize; background: var(--border); transition: background 0.12s; }
+    /* ── Drag handles ────────────────────────────────────────────── */
+    .col-div { flex: 0 0 4px; cursor: col-resize; background: #404040; }
     .col-div:hover, .col-div.drag { background: var(--accent); }
-    .row-div { flex: 0 0 3px; cursor: row-resize; background: var(--border); transition: background 0.12s; }
+    .row-div { flex: 0 0 4px; cursor: row-resize; background: #404040; }
     .row-div:hover, .row-div.drag { background: var(--accent); }
 
-    /* ── Panels ──────────────────────────────────────────────────── */
+    /* ── Win95 3-D raised panel ──────────────────────────────────── */
     .panel {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 3px;
+      background: var(--panel-bg);
+      /* Raised 3-D border: light top/left, dark bottom/right */
+      border-top:    2px solid var(--border-lt);
+      border-left:   2px solid var(--border-lt);
+      border-right:  2px solid var(--border-dk);
+      border-bottom: 2px solid var(--border-dk);
       display: flex; flex-direction: column;
       overflow: hidden;
     }
-    .ptitle {
-      padding: 3px 7px;
-      font-size: 9px; letter-spacing: 1px; color: var(--accent);
-      border-bottom: 1px solid var(--border);
-      flex-shrink: 0;
-    }
-    .ptitle span { color: var(--dim); font-size: 8px; }
-    .pbody { flex: 1; overflow: hidden; position: relative; }
 
-    /* Brain panel fills left col */
+    /* ── Panel title bar (navy with white text) ──────────────────── */
+    .ptitle {
+      padding: 4px 8px;
+      font-size: 16px; letter-spacing: 1px;
+      color: var(--title-fg);
+      background: linear-gradient(to right, #000080 0%, #1084d0 100%);
+      border-bottom: 2px solid var(--border-dk);
+      flex-shrink: 0;
+      font-weight: bold;
+      text-shadow: 1px 1px 0 #000;
+    }
+    .ptitle span {
+      color: #c0c0c0; font-size: 15px; font-weight: normal;
+      text-shadow: none;
+    }
+    .pbody { flex: 1; overflow: hidden; position: relative; background: #000; }
+
+    /* ── Brain panel ─────────────────────────────────────────────── */
     #panel1 { flex: 1; }
     #brain-cv { display: block; width: 100%; height: 100%; }
 
-    /* Vision panel */
+    /* ── Vision panel ────────────────────────────────────────────── */
     #panel2 { flex: 0 0 55%; }
     .vis-grid {
       display: grid;
@@ -95,69 +151,110 @@
     .vis-it   { grid-column: 1 / 3; grid-row: 3; }
     .vis-ach  { grid-column: 1 / 3; grid-row: 2; }
 
-    /* Audio panel */
+    /* ── Audio panel ─────────────────────────────────────────────── */
     #panel3 { flex: 1; }
     .aud-layout { display: flex; flex-direction: column; height: 100%; padding: 2px; gap: 2px; }
-    .stg-box { background: #0d0d20; border: 1px solid var(--accent); border-radius: 3px; padding: 3px 6px; text-align: center; flex-shrink: 0; }
-    .stg-ph  { font-size: 20px; color: var(--accent); }
-    .stg-cf  { font-size: 8px; color: var(--dim); }
+    .stg-box {
+      background: #000020;
+      border-top: 1px solid var(--border-dk); border-left: 1px solid var(--border-dk);
+      border-right: 1px solid var(--border-lt); border-bottom: 1px solid var(--border-lt);
+      padding: 3px 6px; text-align: center; flex-shrink: 0;
+    }
+    .stg-ph  { font-size: 24px; color: var(--accent); text-shadow: 0 0 8px var(--accent); }
+    .stg-cf  { font-size: 15px; color: var(--text-dim); }
 
-    /* Right col panels */
+    /* ── Right col panels ────────────────────────────────────────── */
     #panel4, #panel5, #panel6, #panel7 { flex-shrink: 0; }
-    #col-right { scrollbar-width: thin; scrollbar-color: var(--border) var(--bg); }
+    #col-right { scrollbar-width: thin; scrollbar-color: #404040 #000; }
 
-    /* Chem charts */
+    /* ── Neurochemical charts ────────────────────────────────────── */
     .chem-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; }
     .chem-wrap { position: relative; }
-    .chem-cv  { display: block; width: 100%; height: 44px; background: #0a0a12; }
-    .chem-name { position: absolute; top: 2px; left: 4px; font-size: 8px; }
-    .chem-num  { position: absolute; top: 2px; right: 4px; font-size: 8px; }
+    .chem-cv   { display: block; width: 100%; height: 56px; background: #001200; }
+    .chem-name { position: absolute; top: 2px; left: 4px; font-size: 15px; color: var(--accent); }
+    .chem-num  { position: absolute; top: 2px; right: 4px; font-size: 15px; color: var(--yellow); }
 
-    /* Event log */
-    .evlog { overflow-y: auto; max-height: 70px; padding: 0 6px 4px; }
-    .evrow { font-size: 8px; color: var(--dim); padding: 1px 0; border-bottom: 1px solid #0f0f18; }
-    .evrow b { margin-right: 5px; }
+    /* ── Event log ───────────────────────────────────────────────── */
+    .evlog { overflow-y: auto; max-height: 90px; padding: 0 6px 4px; background: #000a00; }
+    .evrow { font-size: 15px; color: var(--text-dim); padding: 2px 0; border-bottom: 1px solid #001a00; }
+    .evrow b { margin-right: 5px; color: var(--accent); }
 
-    /* Metrics */
-    .mrow { display: flex; justify-content: space-between; padding: 2px 7px; border-bottom: 1px solid var(--border); }
-    .ml { color: var(--dim); }
+    /* ── Metrics rows ────────────────────────────────────────────── */
+    .mrow { display: flex; justify-content: space-between; padding: 2px 7px; border-bottom: 1px solid #003300; }
+    .ml { color: var(--text-dim); }
     .mv { color: var(--text); }
 
-    /* Stage badge */
-    .sbadge { display: inline-block; padding: 2px 10px; border-radius: 3px; font-size: 10px; font-weight: bold; margin: 5px 7px; border: 1px solid; }
+    /* ── Stage badge ─────────────────────────────────────────────── */
+    .sbadge {
+      display: inline-block; padding: 2px 10px;
+      font-size: 16px; font-weight: bold; margin: 4px 7px;
+      border-top: 2px solid var(--border-lt); border-left: 2px solid var(--border-lt);
+      border-right: 2px solid var(--border-dk); border-bottom: 2px solid var(--border-dk);
+    }
 
-    /* Conditions checklist */
-    .cond-grid { display: grid; grid-template-columns: auto 1fr; gap: 1px 6px; padding: 2px 7px 4px; font-size: 9px; }
-    .cond-dot  { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; align-self: center; }
+    /* ── Conditions checklist ────────────────────────────────────── */
+    .cond-grid { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; padding: 3px 8px 5px; font-size: 16px; }
+    .cond-dot  { width: 10px; height: 10px; display: inline-block; flex-shrink: 0; align-self: center; }
 
-    /* Emotion badge */
-    .ebadge { display: inline-block; padding: 2px 10px; border-radius: 3px; border: 1px solid; margin: 4px 7px; font-size: 10px; }
+    /* ── Emotion badge ───────────────────────────────────────────── */
+    .ebadge {
+      display: inline-block; padding: 3px 12px;
+      border-top: 2px solid var(--border-lt); border-left: 2px solid var(--border-lt);
+      border-right: 2px solid var(--border-dk); border-bottom: 2px solid var(--border-dk);
+      margin: 4px 7px; font-size: 17px; font-weight: bold;
+    }
 
-    /* Controls */
-    .ctrl-row { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 7px; border-bottom: 1px solid var(--border); align-items: center; }
-    .ctrl-lbl { color: var(--dim); font-size: 9px; }
-    .btn { background: #13132a; border: 1px solid var(--border); color: var(--text); padding: 3px 8px; border-radius: 3px; cursor: pointer; font-family: var(--font); font-size: 9px; }
-    .btn:hover { background: #1e1e3a; }
-    .btn.g { border-color: var(--green);  color: var(--green); }
-    .btn.r { border-color: var(--red);    color: var(--red); }
-    .btn.o { border-color: var(--orange); color: var(--orange); }
+    /* ── Controls row ────────────────────────────────────────────── */
+    .ctrl-row { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 8px; border-bottom: 1px solid #003300; align-items: center; }
+    .ctrl-lbl { color: var(--text-dim); font-size: 16px; }
+
+    /* Win95-style push button */
+    .btn {
+      background: #c0c0c0;
+      color: #000000;
+      border-top:    2px solid #ffffff;
+      border-left:   2px solid #ffffff;
+      border-right:  2px solid #404040;
+      border-bottom: 2px solid #404040;
+      padding: 3px 10px;
+      cursor: pointer;
+      font-family: var(--font); font-size: 16px; font-weight: bold;
+      border-radius: 0;
+      text-transform: uppercase;
+    }
+    .btn:hover { background: #d8d8d8; }
+    .btn:active {
+      border-top-color: #404040; border-left-color: #404040;
+      border-right-color: #ffffff; border-bottom-color: #ffffff;
+      padding: 3px 7px 1px 9px;
+    }
+    .btn.g { background: #004000; color: var(--green); border-top-color: #008000; border-left-color: #008000; border-right-color: #002000; border-bottom-color: #002000; }
+    .btn.r { background: #400000; color: var(--red);   border-top-color: #800000; border-left-color: #800000; border-right-color: #200000; border-bottom-color: #200000; }
+    .btn.o { background: #402000; color: var(--orange); border-top-color: #804000; border-left-color: #804000; border-right-color: #201000; border-bottom-color: #201000; }
     input[type=range] { accent-color: var(--accent); vertical-align: middle; }
 
-    /* Scheduled list */
-    .sched-list { max-height: 60px; overflow-y: auto; padding: 2px 7px; }
-    .sched-row  { font-size: 8px; color: var(--dim); padding: 1px 0; border-bottom: 1px solid #0f0f18; }
+    /* ── Scheduled list ──────────────────────────────────────────── */
+    .sched-list { max-height: 80px; overflow-y: auto; padding: 2px 7px; background: #000a00; }
+    .sched-row  { font-size: 15px; color: var(--text-dim); padding: 2px 0; border-bottom: 1px solid #001800; }
 
-    /* Mother pending */
-    .mpend { background: #0d0d20; border: 1px solid var(--accent); border-radius: 3px; padding: 3px 7px; margin: 3px 7px; font-size: 9px; min-height: 22px; word-break: break-word; }
+    /* ── Mother pending ──────────────────────────────────────────── */
+    .mpend {
+      background: #000020;
+      border-top: 1px solid var(--border-dk); border-left: 1px solid var(--border-dk);
+      border-right: 1px solid var(--border-lt); border-bottom: 1px solid var(--border-lt);
+      padding: 4px 8px; margin: 3px 7px; font-size: 16px; min-height: 26px;
+      word-break: break-word; color: var(--accent);
+    }
 
-    /* canvas labels */
-    .cv-lbl { font-size: 8px; color: var(--dim); padding: 1px 4px; }
+    /* ── Canvas labels ───────────────────────────────────────────── */
+    .cv-lbl { font-size: 15px; color: var(--text-dim); padding: 2px 5px; }
 
-    /* Panel 8: Environment Observer (bottom strip) */
+    /* ── Panel 8: Environment Observer ──────────────────────────── */
     #panel8 { flex: 0 0 220px; min-height: 80px; flex-direction: column; }
     #env-strip { display: flex; flex: 1; overflow: hidden; min-height: 0; }
     #env-cam-col {
-      flex: 0 0 55%; border-right: 1px solid var(--border);
+      flex: 0 0 55%;
+      border-right: 2px solid #404040;
       display: flex; flex-direction: column; overflow: hidden;
     }
     #env-cv {
@@ -165,38 +262,117 @@
       background: #000000;
     }
     #env-objs {
-      flex: 0 0 auto; max-height: 52px; overflow-y: auto;
-      padding: 2px 6px; border-top: 1px solid var(--border); font-size: 8px;
+      flex: 0 0 auto; max-height: 64px; overflow-y: auto;
+      padding: 2px 6px; border-top: 2px solid #404040; font-size: 15px;
     }
     .env-obj-row {
-      color: var(--dim); padding: 1px 0;
+      color: var(--text-dim); padding: 1px 0;
       display: flex; justify-content: space-between; align-items: center;
-      border-bottom: 1px solid #0a0a14; gap: 4px;
+      border-bottom: 1px solid #001400; gap: 4px;
     }
-    #env-ctrl-col { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
-    .ecsec { border-bottom: 1px solid var(--border); padding: 3px 6px; }
-    .ecsec-lbl { font-size: 8px; color: var(--dim); letter-spacing: 1px; margin-bottom: 2px; }
-    .ecrow { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; margin-bottom: 1px; }
+    #env-ctrl-col { flex: 1; overflow-y: auto; display: flex; flex-direction: column; background: #000; }
+    .ecsec { border-bottom: 1px solid #003300; padding: 6px 8px; }
+    .ecsec-lbl { font-size: 16px; color: var(--accent); letter-spacing: 2px; margin-bottom: 4px; font-weight: bold; }
+    .ec-tag { color: var(--text-dim); font-size: 15px; font-weight: bold; white-space: nowrap; }
+    .ec-val { color: var(--orange); font-size: 15px; font-weight: bold; min-width: 36px; }
+    .ecrow { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 2px; }
     .einp {
-      background: #0a0a14; border: 1px solid var(--border); color: var(--text);
-      font-family: var(--font); font-size: 9px; padding: 1px 3px; border-radius: 2px; width: 52px;
+      background: #000808;
+      border-top:    1px solid var(--border-dk);
+      border-left:   1px solid var(--border-dk);
+      border-right:  1px solid var(--border-lt);
+      border-bottom: 1px solid var(--border-lt);
+      color: var(--text);
+      font-family: var(--font); font-size: 16px; padding: 2px 4px;
+      width: 60px; border-radius: 0;
     }
     .einp.sm { width: 38px; }
     select.einp { width: auto; cursor: pointer; }
 
+    /* ── Scrollbars ──────────────────────────────────────────────── */
     canvas { display: block; }
-    ::-webkit-scrollbar { width: 3px; }
-    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+    ::-webkit-scrollbar { width: 12px; background: #c0c0c0; }
+    ::-webkit-scrollbar-track { background: #c0c0c0; border: 1px solid #808080; }
+    ::-webkit-scrollbar-thumb {
+      background: #c0c0c0;
+      border-top: 2px solid #fff; border-left: 2px solid #fff;
+      border-right: 2px solid #404040; border-bottom: 2px solid #404040;
+    }
+    ::-webkit-scrollbar-button { background: #c0c0c0; height: 12px; }
+
+    /* ── Panel 09: Storage / File Explorer ──────────────────────── */
+    #panel9 { flex-shrink: 0; min-height: 120px; }
+    #storage-path-bar {
+      padding: 3px 8px; font-size: 15px; color: var(--text-dim);
+      border-bottom: 1px solid #003300;
+      background: #000a00;
+      word-break: break-all; line-height: 1.5;
+      flex-shrink: 0;
+    }
+    #storage-path-bar .path-drive { color: var(--yellow); font-weight: bold; }
+    #storage-refresh {
+      float: right; cursor: pointer; color: var(--text-dim);
+      font-size: 17px; padding: 0 4px; line-height: 1.4;
+    }
+    #storage-refresh:hover { color: var(--accent); }
+    #storage-tree {
+      overflow-y: auto; flex: 1; padding: 2px 0;
+      font-size: 15px; font-family: var(--font);
+      background: #000a00;
+    }
+    .st-row {
+      display: flex; align-items: center;
+      padding: 1px 0; cursor: pointer;
+      gap: 0; white-space: nowrap; overflow: hidden;
+    }
+    .st-row:hover { background: #003300; }
+    .st-row.selected { background: #000080; color: #fff; }
+    .st-indent { display: inline-block; flex-shrink: 0; }
+    .st-toggle { flex-shrink: 0; width: 14px; text-align: center; color: var(--text-dim); font-size: 14px; }
+    .st-icon   { flex-shrink: 0; width: 14px; text-align: center; }
+    .st-name   { flex: 1; overflow: hidden; text-overflow: ellipsis; color: var(--text); padding-left: 2px; }
+    .st-meta   { flex-shrink: 0; color: var(--text-dim); font-size: 14px; padding-right: 7px; text-align: right; min-width: 60px; }
+    .st-row.dir .st-name  { color: var(--yellow); }
+    .st-row.dir .st-icon  { color: var(--yellow); }
+    .st-row.file .st-icon { color: var(--text-dim); }
+    .st-row.file:hover .st-name { color: var(--accent); }
+    .storage-empty { color: var(--text-dim); font-size: 14px; padding: 4px 8px; }
+
+    /* ── Phosphor glow on key text ───────────────────────────────── */
+    .glow { text-shadow: 0 0 6px currentColor; }
+    #sim-t, .stg-ph { text-shadow: 0 0 8px currentColor; }
+
+    /* ── Status bar at very bottom ───────────────────────────────── */
+    #statusbar {
+      height: 22px; flex-shrink: 0;
+      background: #c0c0c0;
+      border-top: 2px solid #ffffff;
+      display: flex; align-items: center; gap: 0;
+      font-size: 15px; color: #000; font-family: var(--font);
+      overflow: hidden;
+    }
+    .sb-cell {
+      padding: 0 8px; height: 100%;
+      display: flex; align-items: center;
+      border-right: 2px solid #404040;
+      border-top: 1px solid #ffffff;
+      white-space: nowrap;
+    }
+    .sb-cell:first-child { border-left: 1px solid #ffffff; }
+    .sb-cell.grow { flex: 1; }
+    #sb-ws  { color: #800000; }
+    #sb-ws.on { color: #008000; }
+    #sb-time { color: #000080; font-weight: bold; }
   </style>
 </head>
 <body>
 
 <!-- Header -->
 <div id="hdr">
-  <span class="logo">CAINE</span>
+  <span class="logo">■ CAINE MISSION CONTROL v1.94</span>
   <div id="ws-dot"></div>
-  <span id="ws-lbl">ws://localhost:7734</span>
-  <span id="sim-t">t = 0.000 s</span>
+  <span id="ws-lbl">COM1: 7734 BAUD</span>
+  <span id="sim-t">T+0.000 s</span>
 </div>
 
 <!-- Main layout -->
@@ -287,6 +463,18 @@
       <div id="mc-body"></div>
     </div>
 
+    <!-- Panel 9: Storage / File Explorer -->
+    <div class="panel" id="panel9" style="display:flex;flex-direction:column;max-height:280px;">
+      <div class="ptitle">
+        09 — STORAGE
+        <span id="storage-refresh" title="Refresh">⟳</span>
+      </div>
+      <div id="storage-path-bar">
+        <span class="path-drive" id="storage-path-text">loading…</span>
+      </div>
+      <div id="storage-tree"><span class="storage-empty">scanning…</span></div>
+    </div>
+
   </div><!-- /col-right -->
 
 </div><!-- /top-strip -->
@@ -317,11 +505,11 @@
               <option value="toy">toy</option>
               <option value="light">light</option>
             </select>
-            <span style="color:var(--dim);font-size:8px">x</span>
+            <span class="ec-tag">X</span>
             <input class="einp sm" type="number" id="spawn-x" value="0" step="0.5">
-            <span style="color:var(--dim);font-size:8px">y</span>
+            <span class="ec-tag">Y</span>
             <input class="einp sm" type="number" id="spawn-y" value="1" step="0.5">
-            <span style="color:var(--dim);font-size:8px">z</span>
+            <span class="ec-tag">Z</span>
             <input class="einp sm" type="number" id="spawn-z" value="2" step="0.5">
             <button class="btn g" id="btn-spawn">SPAWN</button>
           </div>
@@ -331,11 +519,11 @@
         <div class="ecsec">
           <div class="ecsec-lbl">LIGHT</div>
           <div class="ecrow">
-            <span style="color:var(--dim);font-size:8px">color</span>
-            <input type="color" id="light-col" value="#fffae6" style="width:26px;height:17px;border:1px solid var(--border);background:#0a0a14;cursor:pointer;border-radius:2px;">
-            <span style="color:var(--dim);font-size:8px">intensity</span>
-            <input type="range" id="light-int" min="0" max="1" step="0.05" value="0.15" style="width:60px;accent-color:var(--orange);">
-            <span id="light-int-val" style="color:var(--orange);font-size:9px;width:28px;">0.15</span>
+            <span class="ec-tag">COLOR</span>
+            <input type="color" id="light-col" value="#fffae6" style="width:36px;height:24px;border:2px solid #404040;background:#0a0a14;cursor:pointer;border-radius:0;">
+            <span class="ec-tag">INTENSITY</span>
+            <input type="range" id="light-int" min="0" max="1" step="0.05" value="0.15" style="width:80px;accent-color:var(--orange);">
+            <span id="light-int-val" class="ec-val">0.15</span>
             <button class="btn o" id="btn-light">SET</button>
           </div>
         </div>
@@ -344,11 +532,11 @@
         <div class="ecsec">
           <div class="ecsec-lbl">PLAY TONE</div>
           <div class="ecrow">
-            <span style="color:var(--dim);font-size:8px">Hz</span>
+            <span class="ec-tag">Hz</span>
             <input class="einp" type="number" id="tone-hz" value="440" step="10" min="20" max="8000">
-            <span style="color:var(--dim);font-size:8px">dur</span>
+            <span class="ec-tag">DUR</span>
             <input class="einp sm" type="number" id="tone-dur" value="0.5" step="0.1" min="0.1" max="10">
-            <span style="color:var(--dim);font-size:8px">vol</span>
+            <span class="ec-tag">VOL</span>
             <input class="einp sm" type="number" id="tone-vol" value="0.5" step="0.1" min="0" max="1">
             <button class="btn" id="btn-tone">▶ PLAY</button>
           </div>
@@ -358,13 +546,13 @@
         <div class="ecsec" style="flex:1;">
           <div class="ecsec-lbl">SCHEDULE EVENT</div>
           <div class="ecrow">
-            <span style="color:var(--dim);font-size:8px">at t=</span>
+            <span class="ec-tag">AT T=</span>
             <input class="einp" type="number" id="sched-t" value="60" step="1" min="0">
-            <span style="color:var(--dim);font-size:8px">s  action</span>
+            <span class="ec-tag">ACTION</span>
             <select class="einp" id="sched-act">
-              <option value="env_spawn">spawn</option>
-              <option value="env_set_light">light</option>
-              <option value="env_play_tone">tone</option>
+              <option value="env_spawn">SPAWN</option>
+              <option value="env_set_light">LIGHT</option>
+              <option value="env_play_tone">TONE</option>
             </select>
             <button class="btn o" id="btn-sched-add">+ ADD</button>
           </div>
@@ -377,12 +565,22 @@
 
 </div><!-- /main -->
 
+<!-- Status bar -->
+<div id="statusbar">
+  <div class="sb-cell"><span id="sb-ws" class="">● OFFLINE</span></div>
+  <div class="sb-cell">CAINE NEURAL ENGINE</div>
+  <div class="sb-cell grow"><span id="sb-status">INITIALIZING SYSTEMS...</span></div>
+  <div class="sb-cell"><span id="sb-time">T+0.000 s</span></div>
+  <div class="sb-cell">MEM: OK</div>
+  <div class="sb-cell">1994 CAINE &amp; ABEL CORP</div>
+</div>
+
 <!-- ────────────────────────────────────────────────────────────────── -->
 <script type="importmap">
 {
   "imports": {
-    "three":         "https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/"
+    "three":         "./vendor/three.module.js",
+    "three/addons/": "./vendor/addons/"
   }
 }
 </script>
@@ -394,16 +592,30 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 // ═══════════════════════════════════════════════════════════
 // WebSocket
 // ═══════════════════════════════════════════════════════════
-const wsDot = document.getElementById('ws-dot');
-const wsLbl = document.getElementById('ws-lbl');
+const wsDot  = document.getElementById('ws-dot');
+const wsLbl  = document.getElementById('ws-lbl');
 const simTEl = document.getElementById('sim-t');
+const sbWs   = document.getElementById('sb-ws');
+const sbTime = document.getElementById('sb-time');
+const sbStat = document.getElementById('sb-status');
 let ws = null;
 let latestFrame = null;
 
 function wsConnect() {
-  ws = new WebSocket('ws://localhost:7734');
-  ws.onopen    = () => { wsDot.className = 'on'; wsLbl.textContent = 'CONNECTED'; };
-  ws.onclose   = () => { wsDot.className = ''; wsLbl.textContent = 'RECONNECTING…'; setTimeout(wsConnect, 2500); };
+  ws = new WebSocket('ws://127.0.0.1:7734');
+  ws.onopen    = () => {
+    wsDot.className = 'on';
+    wsLbl.textContent = 'COM1: CONNECTED';
+    sbWs.className = 'on'; sbWs.textContent = '● ONLINE';
+    sbStat.textContent = 'LINK ESTABLISHED — RECEIVING NEURAL TELEMETRY';
+  };
+  ws.onclose   = () => {
+    wsDot.className = '';
+    wsLbl.textContent = 'COM1: NO CARRIER';
+    sbWs.className = ''; sbWs.textContent = '● OFFLINE';
+    sbStat.textContent = 'SIGNAL LOST — ATTEMPTING RECONNECT...';
+    setTimeout(wsConnect, 2500);
+  };
   ws.onerror   = () => ws.close();
   ws.onmessage = e  => { try { latestFrame = JSON.parse(e.data); } catch(_){} };
 }
@@ -1210,7 +1422,9 @@ function loop() {
   const f = latestFrame;
   latestFrame = null;
 
-  simTEl.textContent = `t = ${(f.t || 0).toFixed(3)} s`;
+  const tStr = `T+${(f.t || 0).toFixed(3)} s`;
+  simTEl.textContent = tStr;
+  sbTime.textContent = tStr;
 
   if (f.panel1_brain)    updateBrain(f.panel1_brain);
   if (f.panel2_vision)   updateVision(f.panel2_vision);
@@ -1286,6 +1500,166 @@ setupRowDivider(
   document.getElementById('panel8'),
 );
 
+
+// ═══════════════════════════════════════════════════════════
+// PANEL 9 — Storage (Windows Explorer-style file tree)
+// ═══════════════════════════════════════════════════════════
+const storageTreeEl  = document.getElementById('storage-tree');
+const storagePathEl  = document.getElementById('storage-path-text');
+const storageRefresh = document.getElementById('storage-refresh');
+
+let _storageRoot = null;
+const _expanded  = new Set();   // paths currently expanded
+let   _selected  = null;        // currently selected path
+
+function _fmtSize(bytes) {
+  if (bytes === 0) return '—';
+  if (bytes < 1024)        return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function _fmtDate(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const yy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yy}-${mm}-${dd} ${hh}:${mi}`;
+}
+
+function _fileIcon(name) {
+  const ext = name.split('.').pop().toLowerCase();
+  const icons = {
+    h5: '🧠', npz: '🧠', json: '{}', jsonl: '{}',
+    png: '🖼', jpg: '🖼', jpeg: '🖼',
+    py: '🐍', js: '📜', html: '🌐',
+    mp4: '🎬', mp3: '🎵', wav: '🎵',
+    txt: '📄', log: '📋', md: '📝',
+    csv: '📊', zip: '📦',
+  };
+  return icons[ext] || '📄';
+}
+
+async function _listDir(p) {
+  if (!window.caine?.fs) return [];
+  const res = await window.caine.fs.list(p);
+  return Array.isArray(res) ? res : [];
+}
+
+async function _renderTree(container, dirPath, depth) {
+  const entries = await _listDir(dirPath);
+  if (!entries.length) {
+    const emp = document.createElement('div');
+    emp.className = 'storage-empty';
+    emp.style.paddingLeft = `${8 + depth * 16}px`;
+    emp.textContent = '(empty)';
+    container.appendChild(emp);
+    return;
+  }
+
+  for (const e of entries) {
+    const row = document.createElement('div');
+    row.className = `st-row ${e.isDir ? 'dir' : 'file'}`;
+    if (e.path === _selected) row.classList.add('selected');
+
+    const indent  = depth * 16;
+    const isOpen  = _expanded.has(e.path);
+
+    row.innerHTML =
+      `<span class="st-indent" style="width:${indent}px"></span>`
+    + (e.isDir
+        ? `<span class="st-toggle">${isOpen ? '▾' : '▸'}</span>`
+        : `<span class="st-toggle"></span>`)
+    + `<span class="st-icon">${e.isDir ? '📁' : _fileIcon(e.name)}</span>`
+    + `<span class="st-name">${e.name}${e.isDir ? '\\' : ''}</span>`
+    + `<span class="st-meta">${e.isDir ? '' : _fmtSize(e.size)}</span>`;
+
+    container.appendChild(row);
+
+    // Sub-container for children (only for dirs)
+    const childContainer = e.isDir ? document.createElement('div') : null;
+    if (childContainer) {
+      childContainer.style.display = isOpen ? '' : 'none';
+      container.appendChild(childContainer);
+      if (isOpen) _renderTree(childContainer, e.path, depth + 1);
+    }
+
+    row.addEventListener('click', async () => {
+      _selected = e.path;
+
+      if (e.isDir) {
+        const toggle = row.querySelector('.st-toggle');
+        if (_expanded.has(e.path)) {
+          _expanded.delete(e.path);
+          toggle.textContent = '▸';
+          childContainer.style.display = 'none';
+          childContainer.innerHTML = '';
+        } else {
+          _expanded.add(e.path);
+          toggle.textContent = '▾';
+          childContainer.style.display = '';
+          childContainer.innerHTML = '';
+          await _renderTree(childContainer, e.path, depth + 1);
+        }
+      }
+      // Highlight selection
+      document.querySelectorAll('.st-row.selected')
+        .forEach(r => r.classList.remove('selected'));
+      row.classList.add('selected');
+    });
+
+    row.addEventListener('dblclick', () => {
+      if (!e.isDir && window.caine?.fs) window.caine.fs.openItem(e.path);
+    });
+  }
+}
+
+async function refreshStorage() {
+  if (!_storageRoot) {
+    if (window.caine?.getStorageRoot) {
+      _storageRoot = await window.caine.getStorageRoot();
+    } else {
+      storagePathEl.textContent = '(storage root unavailable — run via Electron)';
+      storageTreeEl.innerHTML   = '<span class="storage-empty">launch CAINE Mission Control.exe to browse storage</span>';
+      return;
+    }
+  }
+
+  // Format path bar like Windows Explorer
+  const parts = _storageRoot.replace(/\//g, '\\').split('\\');
+  storagePathEl.innerHTML = parts.map((p, i) =>
+    i === 0
+      ? `<span class="path-drive">${p}\\</span>`
+      : (i === parts.length - 1
+          ? `<span style="color:var(--text)">${p}</span>`
+          : `<span>${p}</span><span style="color:var(--dim)">\\</span>`)
+  ).join('');
+
+  storageTreeEl.innerHTML = '';
+  // Always show root-level entries
+  await _renderTree(storageTreeEl, _storageRoot, 0);
+}
+
+// Auto-expand saves\ on first load
+async function initStorage() {
+  await refreshStorage();
+  if (_storageRoot) {
+    const sep = _storageRoot.includes('\\') ? '\\' : '/';
+    _expanded.add(_storageRoot + sep + 'saves');
+    await refreshStorage();
+  }
+}
+
+storageRefresh.addEventListener('click', () => {
+  _expanded.clear();
+  refreshStorage();
+});
+
+// Init after a brief delay to let Electron IPC settle
+setTimeout(initStorage, 800);
 
 // ═══════════════════════════════════════════════════════════
 // Global resize

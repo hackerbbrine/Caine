@@ -18,20 +18,22 @@
     "files": [
       "main.js",
       "preload.js",
-      "index.html"
+      "index.html",
+      "vendor/**/*"
+    ],
+    "extraResources": [
+      { "from": "../caine.lisp",     "to": "caine/caine.lisp" },
+      { "from": "../quicklisp.lisp", "to": "caine/quicklisp.lisp" }
     ],
     "win": {
       "target": [
         { "target": "portable", "arch": ["x64"] },
         { "target": "nsis",     "arch": ["x64"] }
-      ],
-      "icon": "assets/icon.ico"
+      ]
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "installerIcon": "assets/icon.ico",
-      "uninstallerIcon": "assets/icon.ico",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
     },

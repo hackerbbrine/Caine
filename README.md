@@ -17,8 +17,35 @@ cd path/to/CAINE
 sbcl --load caine.lisp --eval "(caine:main)"
 ```
 
-**Requirements:** [SBCL](https://www.sbcl.org/) + [Quicklisp](https://www.quicklisp.org/) (auto-loaded on startup).  
-Quicklisp dependencies loaded automatically: `usocket`, `bordeaux-threads`, `cl-json`, `babel`, `ironclad`, `cl-base64`.
+This boots the substrate, starts the WebSocket telemetry server on `ws://localhost:7734`, spins up the simulation thread, and drops you into the terminal command loop.
+
+**Run headless** (as a daemon behind the Mission Control UI, no terminal loop):
+
+```bash
+sbcl --load caine.lisp --eval "(caine:main :interactive nil)"
+```
+
+### Requirements
+
+- [SBCL](https://www.sbcl.org/) + [Quicklisp](https://www.quicklisp.org/) (Quicklisp auto-loads on startup from `~/quicklisp/` or `C:/quicklisp/`).
+- Quicklisp dependencies loaded automatically: `usocket`, `bordeaux-threads`, `cl-json`, `babel`, `ironclad`, `cl-base64`.
+
+On Windows, SBCL installs cleanly via `winget install SBCL.SBCL`. Quicklisp can be installed with the bundled installer:
+
+```bash
+sbcl --non-interactive --load quicklisp.lisp --eval "(quicklisp-quickstart:install)"
+```
+
+### Neural dynamics
+
+The substrate is a conductance-based Hodgkin-Huxley network integrated with small
+sub-steps (`+dt-sub+` = 0.025 ms) decoupled from the render frame rate. Spontaneous
+activity comes from a sub-rheobase mean current plus Ornstein-Uhlenbeck noise;
+excitation and inhibition are balanced so the cortex settles into irregular,
+biologically-plausible firing (sensory areas ~15–35 Hz, association areas ~7–10 Hz)
+without runaway or silence. Key dynamics knobs, tunable live at the REPL, live near
+the top of `caine.lisp`: `*bg-mu*`, `*bg-sigma*`, `*syn-scale*`, `*inh-scale*`,
+`*ff-scale*`.
 
 ### Mission Control UI (Electron)
 
