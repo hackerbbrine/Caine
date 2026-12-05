@@ -10,6 +10,11 @@
 // u32 to 1; the engine consumes and clears it each tick. Activity-read path is
 // unchanged from v1. (Senses writer not yet implemented here.)
 //
+// v3 adds an engine→Unity motor region (offset at header O_MOTOR_OFF 0x3C):
+// u32 motor_tick, then f32 activation[6] and u32 pressed[6] for the 6 controls
+// (forward, back, left, right, up, down). The character controller reads these
+// to move Caine. (Motor reader not yet implemented here.)
+//
 // NOTE: written against the verified protocol but not yet run inside Unity
 // (Unity not installed in the dev environment). Verify on first Unity launch.
 

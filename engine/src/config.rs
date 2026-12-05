@@ -38,6 +38,14 @@ pub struct Config {
     pub audio_fs: f32,       // audio sample rate fed to the cochlea
     pub audio_window: u32,   // samples per tick the cochlea integrates
     pub sense_amp: f32,      // input current scale (drive strength into i_ext)
+
+    // ── Phase 3 motor ──────────────────────────────────────────────────
+    // Motor neurons occupy the last (6 * motor_group_n) indices of the
+    // population; each of the 6 controls is decoded from its group's rate.
+    pub motor_group_n: u32,    // neurons per control
+    pub motor_window_ms: f32,  // sliding decode window
+    pub motor_ref_hz: f32,     // group firing rate that maps to activation 1.0
+    pub motor_threshold: f32,  // activation (0..1) at/above which a control fires
 }
 
 impl Default for Config {
@@ -71,6 +79,11 @@ impl Default for Config {
             audio_fs: 16000.0,
             audio_window: 256,
             sense_amp: 8.0,
+
+            motor_group_n: 64,
+            motor_window_ms: 50.0,
+            motor_ref_hz: 80.0,
+            motor_threshold: 0.25,
         }
     }
 }

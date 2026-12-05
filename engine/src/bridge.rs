@@ -8,6 +8,7 @@
 //!   0x10 u32 neuron_count        0x24 f32 wall_dt_ms
 //!   0x28 u32 sensory_region_offset  0x2C u32 sense_vec_floats
 //!   0x30 u32 audio_samples          0x34 u32 eye_w   0x38 u32 eye_h
+//!   0x3C u32 motor_region_offset
 //!   0x80 u32 command (Unity→engine)   0x84 f32[8] params
 //!   activity buffer 0, then activity buffer 1 (neuron_count records each)
 //!   sensory region (Unity→engine, protocol v2):
@@ -15,6 +16,10 @@
 //!     +4  f32 sense_vec[sense_vec_floats]
 //!     ..  f32 audio[audio_samples]
 //!     ..  f32 eye_l[eye_w*eye_h]   f32 eye_r[eye_w*eye_h]
+//!   motor region (engine→Unity, protocol v3):
+//!     +0  u32 motor_tick (engine bumps each publish)
+//!     +4  f32 activation[6]   (0..1 per control: fwd,back,left,right,up,down)
+//!     +28 u32 pressed[6]      (1 when activation >= threshold)
 //!
 //! Sync is flag-based (newest-wins): engine writes the non-fresh buffer, then
 //! atomically flips write_buffer_index and bumps tick_counter. Unity always
@@ -22,12 +27,13 @@
 //! Senses flow the other way: Unity writes the sensory region and sets valid=1;
 //! the engine consumes it each tick, falling back to synthetic stimuli if none.
 
+use crate::motor::N_CONTROLS;
 use crate::sensory::RawSenses;
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
 pub const MAGIC: u32 = 0x4341_494E; // "CAIN"
-pub const PROTO: u32 = 2;
+pub const PROTO: u32 = 3;
 
 const HEADER_SIZE: usize = 128; // 0x80
 const CONTROL_SIZE: usize = 64;
@@ -48,7 +54,11 @@ const O_SENS_VEC: usize = 0x2C;
 const O_SENS_AUD: usize = 0x30;
 const O_SENS_EW: usize = 0x34;
 const O_SENS_EH: usize = 0x38;
+const O_MOTOR_OFF: usize = 0x3C;
 const O_COMMAND: usize = 0x80;
+
+/// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32).
+const MOTOR_BYTES: usize = 4 + 4 * N_CONTROLS + 4 * N_CONTROLS;
 
 pub const FLAG_ENGINE_ALIVE: u32 = 1 << 0;
 
@@ -92,6 +102,8 @@ pub struct Bridge {
     next_buf: usize, // which buffer the engine writes next
     sens_off: usize, // byte offset of the sensory region
     sens: SensorySizes,
+    motor_off: usize, // byte offset of the motor region
+    motor_tick: u32,
 }
 
 impl Bridge {
@@ -99,7 +111,8 @@ impl Bridge {
         let n = neuron_count as usize;
         let act_bytes = n * REC_SIZE;
         let sens_off = HEADER_SIZE + CONTROL_SIZE + 2 * act_bytes;
-        let total = sens_off + sens.bytes();
+        let motor_off = sens_off + sens.bytes();
+        let total = motor_off + MOTOR_BYTES;
 
         let path = std::env::temp_dir().join("caine_bridge.shm");
         let file = OpenOptions::new()
@@ -122,6 +135,8 @@ impl Bridge {
             next_buf: 0,
             sens_off,
             sens,
+            motor_off,
+            motor_tick: 0,
         };
 
         b.put_u32(O_MAGIC, MAGIC);
@@ -136,8 +151,10 @@ impl Bridge {
         b.put_u32(O_SENS_AUD, sens.audio as u32);
         b.put_u32(O_SENS_EW, sens.eye_w as u32);
         b.put_u32(O_SENS_EH, sens.eye_h as u32);
+        b.put_u32(O_MOTOR_OFF, motor_off as u32);
         b.put_u32(O_COMMAND, CMD_NONE);
         b.put_u32(sens_off, 0); // senses not yet valid
+        b.put_u32(motor_off, 0); // motor_tick = 0
         b.mmap.flush().ok();
 
         println!(
@@ -214,6 +231,17 @@ impl Bridge {
         self.put_u32(O_TICK, tick);
 
         self.next_buf = 1 - idx;
+    }
+
+    /// Publish the decoded motor state (engine → Unity).
+    pub fn publish_motor(&mut self, activation: &[f32; N_CONTROLS], pressed: &[bool; N_CONTROLS]) {
+        let base = self.motor_off;
+        for i in 0..N_CONTROLS {
+            self.put_f32(base + 4 + 4 * i, activation[i]);
+            self.put_u32(base + 4 + 4 * N_CONTROLS + 4 * i, pressed[i] as u32);
+        }
+        self.motor_tick = self.motor_tick.wrapping_add(1);
+        self.put_u32(base, self.motor_tick); // publish last: marks frame complete
     }
 }
 

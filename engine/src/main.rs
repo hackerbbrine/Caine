@@ -9,6 +9,7 @@ mod brain;
 mod bridge;
 mod config;
 mod gpu;
+mod motor;
 mod rng;
 mod sensory;
 
@@ -16,6 +17,7 @@ use brain::Brain;
 use bridge::{ActivityRecord, Bridge, SensorySizes, CMD_PAUSE, CMD_RESET, CMD_RESUME};
 use config::Config;
 use gpu::Gpu;
+use motor::{MotorDecoder, MotorLayout, CONTROL_NAMES, N_CONTROLS};
 use rng::Rng;
 use sensory::{SensoryLayout, SensorySystem, SyntheticSenses};
 use std::time::{Duration, Instant};
@@ -28,6 +30,7 @@ struct Args {
     nettest: bool,
     sensetest: bool,
     regiontest: bool,
+    motortest: bool,
     n_override: Option<u32>,
 }
 
@@ -40,6 +43,7 @@ fn parse_args() -> Args {
         nettest: false,
         sensetest: false,
         regiontest: false,
+        motortest: false,
         n_override: None,
     };
     let mut it = std::env::args().skip(1);
@@ -50,6 +54,7 @@ fn parse_args() -> Args {
             "--nettest" => a.nettest = true,
             "--sensetest" => a.sensetest = true,
             "--regiontest" => a.regiontest = true,
+            "--motortest" => a.motortest = true,
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
@@ -332,6 +337,68 @@ fn regiontest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Phase 3: drive each motor group in turn and confirm the decoder reports the
+/// matching control (and only it). Proves the brain→controls readout is wired.
+fn motortest(gpu: &Gpu, cfg: &Config) {
+    println!("\n=== motor readout: drive each group, decode the control ===");
+
+    let group_n = cfg.motor_group_n as usize;
+    let front = 64usize; // interior padding before the motor tail
+    let n = (front + N_CONTROLS * group_n) as u32;
+    let layout = MotorLayout::new_tail(n as usize, group_n);
+    let type_id = vec![0u32; n as usize]; // all RS, empty connectivity, no noise
+    let conn = brain::Connectivity::empty(n as usize);
+
+    let window = (cfg.motor_window_ms / cfg.dt_ms).round().max(1.0) as usize;
+    let drive = 25.0f32; // strong supra-rheobase push into the selected group
+
+    let mut all_ok = true;
+    for target in 0..N_CONTROLS {
+        let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, brain::BrainScalars::quiet(cfg.dt_ms), cfg.seed + target as u64);
+        let mut dec = MotorDecoder::new(layout, window, cfg.dt_ms, cfg.motor_ref_hz, cfg.motor_threshold);
+
+        let mut i_ext = vec![0.0f32; n as usize];
+        let g = layout.groups[target];
+        for v in i_ext[g.start..g.end()].iter_mut() {
+            *v = drive;
+        }
+        brain.set_i_ext(&i_ext);
+
+        for _ in 0..(window * 2) {
+            brain.step(1);
+            let sp = brain.read_spike();
+            dec.push(&sp);
+        }
+        let act = dec.activations();
+        let press = dec.pressed();
+        let winner = argmax(&act);
+        let others_max = (0..N_CONTROLS)
+            .filter(|&i| i != target)
+            .map(|i| act[i])
+            .fold(0.0f32, f32::max);
+        let ok = winner == target && press[target] && others_max < cfg.motor_threshold;
+        if !ok {
+            all_ok = false;
+        }
+        println!(
+            "  drive {:<7} -> act {:.2}  (next-highest {:.2})  pressed={:<5}  [{}]",
+            CONTROL_NAMES[target],
+            act[target],
+            others_max,
+            press[target],
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    println!(
+        "verdict: {}",
+        if all_ok {
+            "PASS — each control is driven independently by its own neuron group"
+        } else {
+            "FAIL — motor decode cross-talk or miss"
+        }
+    );
+}
+
 fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for i in 1..v.len() {
@@ -368,6 +435,10 @@ fn main() {
     }
     if args.regiontest {
         regiontest(&gpu, &cfg);
+        return;
+    }
+    if args.motortest {
+        motortest(&gpu, &cfg);
         return;
     }
 
@@ -426,6 +497,26 @@ fn main() {
         eye_h: cfg.eye_h as usize,
     };
     let mut i_ext = vec![0.0f32; n];
+
+    // Motor system: the last 6*group_n neurons form six control groups; a
+    // sliding-window rate decoder turns their firing into Caine's 6 controls.
+    let motor_layout = MotorLayout::new_tail(n, cfg.motor_group_n as usize);
+    let per_tick_ms = cfg.dt_ms * cfg.steps_per_tick as f32;
+    let motor_window = (cfg.motor_window_ms / per_tick_ms).round().max(1.0) as usize;
+    let mut motor = MotorDecoder::new(
+        motor_layout,
+        motor_window,
+        per_tick_ms,
+        cfg.motor_ref_hz,
+        cfg.motor_threshold,
+    );
+    println!(
+        "motor       : output {} neurons  (6 x {} @ idx {}..{})",
+        motor_layout.total, cfg.motor_group_n, motor_layout.start, n
+    );
+    if motor_layout.start < layout.total {
+        eprintln!("warning: motor region overlaps sensory input (neuron_count too small)");
+    }
 
     let mut bridge = if args.headless {
         println!("mode        : headless (no bridge)");
@@ -492,22 +583,36 @@ fn main() {
                 rec.v = vv;
                 rec.spike = s;
             }
+            // Decode motor groups' firing into the 6 controls.
+            motor.push(&sp);
         }
+
+        let m_act = motor.activations();
+        let m_press = motor.pressed();
 
         if let Some(b) = bridge.as_mut() {
             b.publish(&records, sim_time_ms, wall_dt_ms);
+            b.publish_motor(&m_act, &m_press);
         }
 
         tick += 1;
         if last_report.elapsed() >= Duration::from_secs(2) {
             let active = records.iter().filter(|r| r.spike != 0).count();
+            let held: Vec<&str> = CONTROL_NAMES
+                .iter()
+                .zip(m_press.iter())
+                .filter(|&(_, &p)| p)
+                .map(|(name, _)| *name)
+                .collect();
+            let motor_str = if held.is_empty() { "—".to_string() } else { held.join("+") };
             println!(
-                "tick {:>7}  sim_t {:>8.1} ms  active {:>6} / {}  ({:.0} Hz)",
+                "tick {:>7}  sim_t {:>8.1} ms  active {:>6} / {}  ({:.0} Hz)  motor: {}",
                 tick,
                 sim_time_ms,
                 active,
                 n,
-                tick as f32 / start.elapsed().as_secs_f32()
+                tick as f32 / start.elapsed().as_secs_f32(),
+                motor_str
             );
             last_report = Instant::now();
         }

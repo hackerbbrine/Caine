@@ -34,3 +34,11 @@ eye_h          = 32       # retina height (per eye)
 audio_fs       = 16000.0  # audio sample rate into the cochlea
 audio_window   = 256      # samples per tick the cochlea integrates
 sense_amp      = 8.0      # sensory drive strength (into i_ext)
+
+# ── Phase 3 motor ─────────────────────────────────
+# Motor neurons = last (6 * motor_group_n) of the population; each of the 6
+# controls (fwd, back, left, right, up, down) is decoded from its group's rate.
+motor_group_n  = 64       # neurons per control
+motor_window_ms = 50.0    # sliding decode window
+motor_ref_hz   = 80.0     # group rate mapped to activation 1.0
+motor_threshold = 0.25    # activation (0..1) at/above which a control fires
