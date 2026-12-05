@@ -10,6 +10,7 @@ mod bridge;
 mod config;
 mod gpu;
 mod rng;
+mod sensory;
 
 use brain::Brain;
 use bridge::{ActivityRecord, Bridge, CMD_PAUSE, CMD_RESET, CMD_RESUME};
@@ -24,6 +25,7 @@ struct Args {
     ticks: Option<u64>, // stop after N ticks (for tests); None = run forever
     selftest: bool,
     nettest: bool,
+    sensetest: bool,
     n_override: Option<u32>,
 }
 
@@ -34,6 +36,7 @@ fn parse_args() -> Args {
         ticks: None,
         selftest: false,
         nettest: false,
+        sensetest: false,
         n_override: None,
     };
     let mut it = std::env::args().skip(1);
@@ -42,6 +45,7 @@ fn parse_args() -> Args {
             "--headless" => a.headless = true,
             "--selftest" => a.selftest = true,
             "--nettest" => a.nettest = true,
+            "--sensetest" => a.sensetest = true,
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
@@ -172,6 +176,96 @@ fn nettest(gpu: &Gpu, cfg: &Config, n: u32) {
     );
 }
 
+/// Phase 2 sensory tests: verify each encoder mathematically, then confirm a
+/// sense input actually drives the right brain neurons.
+fn sensetest(gpu: &Gpu) {
+    use sensory::{Cochlea, PopulationCoder, Retina};
+    println!("\n=== sensory encoders ===");
+
+    // 1) Population coder: a value should light the neurons whose preferred value matches.
+    let pc = PopulationCoder::new(32, 0.08, 1.0);
+    let mut out = vec![0.0f32; 32];
+    pc.encode(0.5, &mut out);
+    let peak = argmax(&out);
+    println!(
+        "pop-coder   : value 0.5 -> peak at neuron {}/32 (expect ~16)  [{}]",
+        peak,
+        if (peak as i32 - 16).abs() <= 2 { "PASS" } else { "FAIL" }
+    );
+
+    // 2) Cochlea: a 1 kHz tone should peak the band nearest 1 kHz.
+    let fs = 16000.0;
+    let n_ch = 32;
+    let mut coch = Cochlea::new(n_ch, 100.0, 8000.0, fs, 1.0);
+    let tone: Vec<f32> = (0..1600)
+        .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / fs).sin())
+        .collect();
+    let mut co = vec![0.0f32; n_ch];
+    coch.encode(&tone, &mut co);
+    let cpk = argmax(&co);
+    println!(
+        "cochlea     : 1 kHz tone -> peak band {} (center {:.0} Hz)  [{}]",
+        cpk,
+        coch.center_freqs[cpk],
+        if (coch.center_freqs[cpk] - 1000.0).abs() < 300.0 { "PASS" } else { "FAIL" }
+    );
+
+    // 3) Retina: a bright spot should fire the ganglion cell at that pixel.
+    let (w, h) = (16usize, 16usize);
+    let mut img = vec![0.0f32; w * h];
+    let (sx, sy) = (4usize, 4usize);
+    img[sy * w + sx] = 1.0;
+    let ret = Retina::new(w, h, 1.0);
+    let mut ro = vec![0.0f32; w * h];
+    ret.encode(&img, &mut ro);
+    let rpk = argmax(&ro);
+    println!(
+        "retina      : spot at ({},{}) -> peak pixel ({},{})  [{}]",
+        sx,
+        sy,
+        rpk % w,
+        rpk / w,
+        if rpk == sy * w + sx { "PASS" } else { "FAIL" }
+    );
+
+    // 4) Integration: drive a 128-neuron input population and confirm the brain
+    //    fires most where the value points. Empty connectivity + no noise → clean.
+    println!("--- integration: sense -> brain ---");
+    let n = 256u32;
+    let type_id = vec![0u32; n as usize];
+    let conn = brain::Connectivity::empty(n as usize);
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, brain::BrainScalars::quiet(1.0), 7);
+
+    let input_pop = 128usize;
+    let value = 0.3f32;
+    let coder = PopulationCoder::new(input_pop, 0.06, 8.0);
+    let mut i_ext = vec![0.0f32; n as usize];
+    coder.encode(value, &mut i_ext[0..input_pop]);
+    brain.set_i_ext(&i_ext);
+    brain.step(500);
+    let counts = brain.read_spike_counts();
+    let fired_peak = argmax(&counts[0..input_pop].iter().map(|&c| c as f32).collect::<Vec<_>>());
+    let expected = (value * (input_pop - 1) as f32) as usize;
+    println!(
+        "drive value {} -> brain fires most at neuron {}/{} (expect ~{})  [{}]",
+        value,
+        fired_peak,
+        input_pop,
+        expected,
+        if (fired_peak as i32 - expected as i32).abs() <= 6 { "PASS" } else { "FAIL" }
+    );
+}
+
+fn argmax(v: &[f32]) -> usize {
+    let mut best = 0;
+    for i in 1..v.len() {
+        if v[i] > v[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 fn main() {
     let args = parse_args();
     println!("=== Caine Engine (Phase 0) ===");
@@ -190,6 +284,10 @@ fn main() {
     }
     if args.nettest {
         nettest(&gpu, &cfg, args.n_override.unwrap_or(20_000));
+        return;
+    }
+    if args.sensetest {
+        sensetest(&gpu);
         return;
     }
 
