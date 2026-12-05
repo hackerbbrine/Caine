@@ -15,7 +15,8 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
 | Persistence: save/resume the whole brain bit-for-bit | `snapshot.rs`, `brain.rs` | `--snaptest` |
-| Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | protocol-matched (Unity not yet run); spec in `UNITY_INTEGRATION.md` |
+| Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
+| Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
 | CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/snapshot | `cargo test` (13 passing) |
 
@@ -47,15 +48,27 @@ pushing past ~200k to realtime needs spike-driven scatter, which WGSL blocks tod
 `--learntest` and `--reflextest` show the correct pathway saturating to the ceiling
 and the wrong one collapsing to ~0, with final policy accuracy ~100%.
 
-## Not done yet (needs Unity)
+## Unity body (done 2026-12-05)
 
-- Character rig (Ringmaster jaw + mismatched eyes), 3D world, controller that
-  writes real sight/sound into the sensory region and reads the 6 motor controls.
+`unity/` is a real compiling Unity 6 (6000.0.64f1) Built-in-RP project, assembled
+and built headless through the Unity CLI. `Caine/Build Scene` builds the demo
+scene from code (floating jaw + two eyes, binocular eye cameras, world props,
+neuron point cloud); `Caine/Build Player` makes a StandaloneWindows64 player.
+Runtime components: CaineBridge (v3 client), CaineMotor (6 controls → forces on a
+gravity-free Rigidbody), CaineSenseWriter (eye cams → retinas, raycast fan → sense
+vector), CaineStatus, CaineVisualizer (instanced neuron cloud). The built player
+links to a running engine over the shared-memory bridge — confirmed via Player.log.
+
+## Not done yet
+
+- A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
+  black). Everything up to the bridge is verified headless.
 - Live, continuous learning driven by a real task/Teacher (the test harness proves
   the mechanism; the live loop currently runs with plasticity off by default).
 - The pre-trained deep-RL Teacher policy (plugs into the `Teacher` trait).
 - 1M-neuron realtime: needs spike-bitmask / spike-driven scatter + a faster
   connectivity builder.
+- Nicer character rig/world; CainePoints.shader billboard assumes 6 verts (cosmetic).
 
 ## Run it
 
