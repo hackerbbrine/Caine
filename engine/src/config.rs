@@ -24,6 +24,8 @@ pub struct Config {
     pub bg_mu: f32,         // mean background current (below rheobase)
     pub bg_sigma: f32,      // OU noise std-dev
     pub syn_scale: f32,     // synaptic weight scale
+    pub w_exc: f32,         // excitatory synapse weight (positive)
+    pub w_inh: f32,         // inhibitory synapse weight magnitude (applied negative)
     pub stdp_enabled: bool,
 }
 
@@ -47,6 +49,8 @@ impl Default for Config {
             bg_mu: 3.0,
             bg_sigma: 4.0,
             syn_scale: 1.0,
+            w_exc: 0.5,
+            w_inh: 3.0,
             stdp_enabled: false,
         }
     }

@@ -5,11 +5,13 @@
 //! brain core (Phase 1) replaces the dummy generator; everything around it
 //! (config, bridge, tick loop) stays.
 
+mod brain;
 mod bridge;
 mod config;
 mod gpu;
 mod rng;
 
+use brain::Brain;
 use bridge::{ActivityRecord, Bridge, CMD_PAUSE, CMD_RESET, CMD_RESUME};
 use config::Config;
 use gpu::Gpu;
@@ -20,20 +22,74 @@ struct Args {
     config: String,
     headless: bool,
     ticks: Option<u64>, // stop after N ticks (for tests); None = run forever
+    selftest: bool,
+    nettest: bool,
+    n_override: Option<u32>,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { config: "../configs/default.toml".into(), headless: false, ticks: None };
+    let mut a = Args {
+        config: "../configs/default.toml".into(),
+        headless: false,
+        ticks: None,
+        selftest: false,
+        nettest: false,
+        n_override: None,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--headless" => a.headless = true,
+            "--selftest" => a.selftest = true,
+            "--nettest" => a.nettest = true,
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
+            "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
             other => eprintln!("warning: unknown arg {other}"),
         }
     }
     a
+}
+
+/// f–I curve on single RS neurons: inject a current ramp, run 1 s, report Hz.
+/// Validates Izhikevich dynamics on the GPU (catches the old HH-style flatline).
+fn selftest(gpu: &Gpu) {
+    println!("\n=== self-test: single-neuron f-I curve (RS, 1000 ms) ===");
+    let n = 64u32;
+    let type_id = vec![0u32; n as usize]; // all RS excitatory
+    let conn = brain::Connectivity::empty(n as usize);
+    let brain = Brain::new(
+        &gpu.device,
+        &gpu.queue,
+        n,
+        &type_id,
+        &conn,
+        brain::BrainScalars::quiet(1.0),
+        1,
+    );
+    let i_ext: Vec<f32> = (0..n).map(|k| (k as f32) / (n as f32) * 20.0).collect();
+    brain.set_i_ext(&i_ext);
+    brain.step(1000); // 1000 steps @ dt=1 ms = 1 s
+    let counts = brain.read_spike_counts();
+    for k in (0..n as usize).step_by(8) {
+        let bar = "#".repeat((counts[k] / 2) as usize);
+        println!("  I={:>5.1}  {:>4} Hz  {}", i_ext[k], counts[k], bar);
+    }
+    let rheobase = i_ext
+        .iter()
+        .zip(&counts)
+        .find(|(_, c)| **c > 0)
+        .map(|(i, _)| *i);
+    println!("approx rheobase: {:?} µA (expected ~3–5 for RS)", rheobase);
+    let hi = *counts.last().unwrap();
+    println!(
+        "verdict: {}",
+        if rheobase.is_some() && hi > 10 && hi < 500 {
+            "PASS — smooth firing onset, no flatline, no runaway"
+        } else {
+            "CHECK — unexpected f-I shape"
+        }
+    );
 }
 
 /// Scatter neurons uniformly in a sphere (deterministic from seed).
@@ -55,6 +111,67 @@ fn scatter_positions(n: usize, radius: f32, seed: u64) -> Vec<[f32; 3]> {
     out
 }
 
+/// Network dynamics test: build a sparse E/I network, run 1 s, report population
+/// firing stats. The key Phase-1 guard against flatline (0 Hz) and seizure (runaway).
+fn nettest(gpu: &Gpu, cfg: &Config, n: u32) {
+    println!("\n=== network test: sparse E/I network, 1000 ms ===");
+    let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
+    let mut rng = Rng::new(cfg.seed ^ 0xEE11);
+    let type_id: Vec<u32> =
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+    let excit = type_id.iter().filter(|&&t| t == 0).count();
+
+    let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
+    println!(
+        "neurons {} ({} exc / {} inh), synapses {}, avg in-degree {:.1}",
+        n,
+        excit,
+        n as usize - excit,
+        conn.synapses(),
+        conn.synapses() as f32 / n as f32
+    );
+
+    let brain = Brain::new(
+        &gpu.device,
+        &gpu.queue,
+        n,
+        &type_id,
+        &conn,
+        brain::BrainScalars::from_config(cfg),
+        cfg.seed,
+    );
+
+    let ms = 1000u32;
+    let t0 = std::time::Instant::now();
+    brain.step_network(ms);
+    let counts = brain.read_spike_counts();
+    let wall = t0.elapsed().as_secs_f32();
+
+    let total: u64 = counts.iter().map(|&c| c as u64).sum();
+    let active = counts.iter().filter(|&&c| c > 0).count();
+    let mean_hz = total as f32 / n as f32 / (ms as f32 / 1000.0);
+    let max_hz = *counts.iter().max().unwrap();
+    println!(
+        "mean rate {:.2} Hz   active {}/{} ({:.0}%)   max {} Hz",
+        mean_hz,
+        active,
+        n,
+        100.0 * active as f32 / n as f32,
+        max_hz
+    );
+    println!("compute: {:.0} bio-ms / wall-s  ({:.1}x realtime)", ms as f32 / wall, 1.0 / wall * (ms as f32 / 1000.0));
+
+    let ok = mean_hz > 0.2 && mean_hz < 40.0 && max_hz < 500;
+    println!(
+        "verdict: {}",
+        if ok {
+            "PASS — sustained sparse activity (no flatline, no seizure)"
+        } else {
+            "TUNE — adjust bg_mu / bg_sigma / w_exc / w_inh"
+        }
+    );
+}
+
 fn main() {
     let args = parse_args();
     println!("=== Caine Engine (Phase 0) ===");
@@ -66,11 +183,37 @@ fn main() {
 
     let gpu = Gpu::new();
     gpu.report();
-    // (device/queue are held for Phase 1; silence unused warnings for now)
-    let _ = (&gpu.device, &gpu.queue);
+
+    if args.selftest {
+        selftest(&gpu);
+        return;
+    }
+    if args.nettest {
+        nettest(&gpu, &cfg, args.n_override.unwrap_or(20_000));
+        return;
+    }
 
     let n = cfg.neuron_count as usize;
     let positions = scatter_positions(n, cfg.volume_radius, cfg.seed);
+    let mut rng = Rng::new(cfg.seed ^ 0xEE11);
+    let type_id: Vec<u32> =
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+    println!("building connectivity for {n} neurons...");
+    let conn = brain::build_connectivity(n, &positions, &type_id, &cfg, cfg.seed);
+    println!(
+        "synapses    : {} (avg in-degree {:.1})",
+        conn.synapses(),
+        conn.synapses() as f32 / n as f32
+    );
+    let brain = Brain::new(
+        &gpu.device,
+        &gpu.queue,
+        cfg.neuron_count,
+        &type_id,
+        &conn,
+        brain::BrainScalars::from_config(&cfg),
+        cfg.seed,
+    );
 
     let mut bridge = if args.headless {
         println!("mode        : headless (no bridge)");
@@ -120,14 +263,13 @@ fn main() {
 
         if !paused {
             sim_time_ms += cfg.dt_ms * cfg.steps_per_tick as f32;
-            // DUMMY dynamics (Phase 1 replaces this with the GPU brain):
-            // a travelling wave of membrane potential across the 3D volume.
-            let t = sim_time_ms * 0.01;
-            for rec in records.iter_mut() {
-                let phase = rec.pos[0] * 0.05 + rec.pos[1] * 0.03 + rec.pos[2] * 0.04;
-                let v = -65.0 + 50.0 * (t + phase).sin();
-                rec.v = v;
-                rec.spike = if v >= 25.0 { 1 } else { 0 };
+            // Real GPU brain: advance, then read membrane potential + spikes.
+            brain.step_network(cfg.steps_per_tick);
+            let v = brain.read_v();
+            let sp = brain.read_spike();
+            for (rec, (&vv, &s)) in records.iter_mut().zip(v.iter().zip(sp.iter())) {
+                rec.v = vv;
+                rec.spike = s;
             }
         }
 

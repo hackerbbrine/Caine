@@ -20,4 +20,6 @@ tau_ou_ms      = 5.0
 bg_mu          = 3.0
 bg_sigma       = 4.0
 syn_scale      = 1.0
+w_exc          = 0.5
+w_inh          = 3.0
 stdp_enabled   = false
