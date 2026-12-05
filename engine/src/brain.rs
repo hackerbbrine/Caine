@@ -137,6 +137,10 @@ impl Connectivity {
 
 /// Build sparse, distance-biased connectivity. Dale's principle: a neuron's
 /// outgoing weights share its sign (excitatory +, inhibitory −).
+///
+/// Parallel over presynaptic neurons: each `pre` seeds its own PRNG, so the
+/// result is identical regardless of thread count (deterministic). Edges are
+/// bucketed into CSC-by-post order afterward.
 pub fn build_connectivity(
     n: usize,
     pos: &[[f32; 3]],
@@ -144,53 +148,79 @@ pub fn build_connectivity(
     cfg: &Config,
     seed: u64,
 ) -> Connectivity {
-    let mut rng = Rng::new(seed ^ 0xC0FFEE_1234);
     let k = cfg.k_out as usize;
     let lambda = cfg.lambda;
     let p0 = cfg.p0;
     let lr = cfg.long_range;
+    let w_exc = cfg.w_exc;
+    let w_inh = cfg.w_inh;
     let max_attempts = (k * 16).max(2000);
 
-    let mut incoming: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+    let nthreads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).min(n.max(1));
+    let chunk = n.div_ceil(nthreads.max(1));
 
-    for pre in 0..n {
-        let w = if type_id[pre] == 0 { cfg.w_exc } else { -cfg.w_inh };
-        let mut added = 0usize;
-        let mut attempts = 0usize;
-        while added < k && attempts < max_attempts {
-            attempts += 1;
-            let j = (rng.next_u64() % n as u64) as usize;
-            if j == pre {
-                continue;
-            }
-            let dx = pos[pre][0] - pos[j][0];
-            let dy = pos[pre][1] - pos[j][1];
-            let dz = pos[pre][2] - pos[j][2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            let prob = p0 * (-dist / lambda).exp() + lr;
-            if rng.f32() < prob {
-                incoming[j].push((pre as u32, w));
-                added += 1;
-            }
+    // Each thread returns its edges as (post, pre, weight), in ascending `pre`.
+    let parts: Vec<Vec<(u32, u32, f32)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..nthreads)
+            .map(|ti| {
+                let (pos, type_id) = (pos, type_id);
+                s.spawn(move || {
+                    let start = ti * chunk;
+                    let end = ((ti + 1) * chunk).min(n);
+                    let mut local: Vec<(u32, u32, f32)> = Vec::new();
+                    for pre in start..end {
+                        let w = if type_id[pre] == 0 { w_exc } else { -w_inh };
+                        let mut rng = Rng::new(
+                            seed ^ 0xC0FFEE_1234 ^ (pre as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        );
+                        let (px, py, pz) = (pos[pre][0], pos[pre][1], pos[pre][2]);
+                        let mut added = 0usize;
+                        let mut attempts = 0usize;
+                        while added < k && attempts < max_attempts {
+                            attempts += 1;
+                            let j = (rng.next_u64() % n as u64) as usize;
+                            if j == pre {
+                                continue;
+                            }
+                            let dx = px - pos[j][0];
+                            let dy = py - pos[j][1];
+                            let dz = pz - pos[j][2];
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let prob = p0 * (-dist / lambda).exp() + lr;
+                            if rng.f32() < prob {
+                                local.push((j as u32, pre as u32, w));
+                                added += 1;
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    // Count incoming per post, prefix-sum to offsets, then scatter into place.
+    let mut offsets = vec![0u32; n + 1];
+    for part in &parts {
+        for &(post, _, _) in part {
+            offsets[post as usize + 1] += 1;
         }
     }
-
-    let mut offsets = vec![0u32; n + 1];
     for j in 0..n {
-        offsets[j + 1] = offsets[j] + incoming[j].len() as u32;
+        offsets[j + 1] += offsets[j];
     }
     let e = offsets[n] as usize;
-    let mut pre_index = Vec::with_capacity(e.max(1));
-    let mut weight = Vec::with_capacity(e.max(1));
-    for j in 0..n {
-        for &(p, w) in &incoming[j] {
-            pre_index.push(p);
-            weight.push(w);
+    let mut pre_index = vec![0u32; e.max(1)];
+    let mut weight = vec![0.0f32; e.max(1)];
+    let mut cursor = offsets.clone();
+    for part in &parts {
+        for &(post, pre, w) in part {
+            let idx = cursor[post as usize] as usize;
+            pre_index[idx] = pre;
+            weight[idx] = w;
+            cursor[post as usize] += 1;
         }
-    }
-    if pre_index.is_empty() {
-        pre_index.push(0);
-        weight.push(0.0);
     }
 
     Connectivity { offsets, pre_index, weight }
