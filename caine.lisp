@@ -31,6 +31,21 @@
 
 (in-package #:caine)
 
+;; NOTE: Common Lisp strings do NOT interpret C-style escapes — "\r" is just the
+;; letter #\r, never a carriage return.  HTTP and the WebSocket handshake require
+;; real CRLF (CR #\Return + LF #\Linefeed) line endings, so build header blocks
+;; with this helper instead of embedding "\r~%" (which emits "r"+LF and makes
+;; browsers reject the handshake: the dreaded NO CARRIER).
+(defun http-crlf (&rest lines)
+  "Join LINES with CRLF and terminate the header block with a trailing CRLF."
+  (with-output-to-string (s)
+    (dolist (l lines)
+      (write-string l s)
+      (write-char #\Return s)
+      (write-char #\Linefeed s))
+    (write-char #\Return s)
+    (write-char #\Linefeed s)))
+
 ;;; ── 1.  CONSTANTS ───────────────────────────────────────────────────────────
 
 (defconstant +dt+            0.020d0)
@@ -751,9 +766,11 @@
                                              :timeout 2))
              (stream (usocket:socket-stream sock))
              (body   (babel:string-to-octets body-str :encoding :utf-8))
-             (req    (format nil
-                             "POST ~a HTTP/1.1\r~%Host: ~a:~d\r~%Content-Type: application/json\r~%Content-Length: ~d\r~%Connection: close\r~%\r~%"
-                             path host port (length body))))
+             (req    (http-crlf (format nil "POST ~a HTTP/1.1" path)
+                                (format nil "Host: ~a:~d" host port)
+                                "Content-Type: application/json"
+                                (format nil "Content-Length: ~d" (length body))
+                                "Connection: close")))
         (write-sequence (babel:string-to-octets req :encoding :ascii) stream)
         (write-sequence body stream)
         (finish-output stream)
@@ -920,8 +937,10 @@
                      (base64-str (sha1-bytes
                                   (concatenate 'string raw-key
                                                "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))))
-    (format nil "HTTP/1.1 101 Switching Protocols\r~%Upgrade: websocket\r~%Connection: Upgrade\r~%Sec-WebSocket-Accept: ~a\r~%\r~%"
-            (or accept ""))))
+    (http-crlf "HTTP/1.1 101 Switching Protocols"
+               "Upgrade: websocket"
+               "Connection: Upgrade"
+               (format nil "Sec-WebSocket-Accept: ~a" (or accept "")))))
 
 (defun ws-encode-text (text)
   "Encode TEXT as an unmasked WebSocket text frame."
