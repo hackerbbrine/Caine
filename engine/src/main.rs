@@ -38,6 +38,34 @@ struct Args {
     save: Option<String>,
     load: Option<String>,
     n_override: Option<u32>,
+    reflextest: bool,
+    help: bool,
+}
+
+fn print_usage() {
+    println!(
+        "Caine Engine — GPU spiking-neural-network core\n\n\
+         USAGE: engine [MODE] [OPTIONS]\n\n\
+         Default (no mode): run the live brain, stream activity to Unity over the\n\
+         shared-memory bridge, drive senses (synthetic until Unity), decode motor.\n\n\
+         MODES (run a self-test and exit):\n  \
+           --selftest     single-neuron f-I curve (Izhikevich dynamics)\n  \
+           --nettest      sparse E/I network stats + realtime factor\n  \
+           --sensetest    sensory encoders (population / cochlea / retina)\n  \
+           --regiontest   senses route into their own cortical regions\n  \
+           --motortest    each of the 6 controls decodes from its own group\n  \
+           --learntest    reward-modulated STDP learns a cue->action mapping\n  \
+           --reflextest   full stack: a sense cue learns to trigger a control\n  \
+           --snaptest     save/load round-trip is bit-for-bit identical\n\n\
+         OPTIONS:\n  \
+           --config <path>  config TOML (default ../configs/default.toml)\n  \
+           --n <count>      override neuron_count\n  \
+           --ticks <n>      stop the live loop after n ticks\n  \
+           --headless       live loop without the Unity bridge\n  \
+           --save <path>    write the brain on clean exit\n  \
+           --load <path>    resume a saved brain instead of building fresh\n  \
+           --help, -h       this message"
+    );
 }
 
 fn parse_args() -> Args {
@@ -55,6 +83,8 @@ fn parse_args() -> Args {
         save: None,
         load: None,
         n_override: None,
+        reflextest: false,
+        help: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -67,11 +97,13 @@ fn parse_args() -> Args {
             "--motortest" => a.motortest = true,
             "--learntest" => a.learntest = true,
             "--snaptest" => a.snaptest = true,
+            "--reflextest" => a.reflextest = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
+            "--help" | "-h" => a.help = true,
             other => eprintln!("warning: unknown arg {other}"),
         }
     }
@@ -634,6 +666,158 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Full-stack sensorimotor reflex: a bright vertical bar on the LEFT vs RIGHT of
+/// a (retina-encoded) visual field must learn to trigger the LEFT vs RIGHT motor
+/// group — taught by reward alone. Exercises retina → brain → motor groups →
+/// Teacher → reward-modulated STDP as one pipeline.
+fn reflextest(gpu: &Gpu, cfg: &Config) {
+    use sensory::Retina;
+    use teacher::{AssocLesson, Teacher};
+    println!("\n=== sensorimotor reflex: see a side -> move that way ===");
+
+    let (w, h) = (8usize, 16usize);
+    let n_pix = w * h; // retina input neurons
+    let out_n = 32usize; // per motor group (LEFT, RIGHT)
+    let k_inh = 12usize;
+    let n = (n_pix + 2 * out_n + 2 * k_inh) as u32;
+    let in_lo = 0usize;
+    let lft_lo = n_pix; // LEFT motor group
+    let rgt_lo = n_pix + out_n; // RIGHT motor group
+    let ihl_lo = n_pix + 2 * out_n; // inh driven by LEFT, suppresses RIGHT
+    let ihr_lo = ihl_lo + k_inh; // inh driven by RIGHT, suppresses LEFT
+    let w_init = 0.1f32;
+    let w_oe = 0.7f32;
+    let w_fb = 2.5f32;
+
+    let mut offsets = vec![0u32; n as usize + 1];
+    let mut pre_index = Vec::new();
+    let mut weight = Vec::new();
+    let mut edge = |p: usize, wt: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
+        pi.push(p as u32);
+        ww.push(wt);
+    };
+    for post in 0..n as usize {
+        if (lft_lo..lft_lo + out_n).contains(&post) {
+            for pre in in_lo..in_lo + n_pix {
+                edge(pre, w_init, &mut pre_index, &mut weight);
+            }
+            for pre in ihr_lo..ihr_lo + k_inh {
+                edge(pre, -w_fb, &mut pre_index, &mut weight);
+            }
+        } else if (rgt_lo..rgt_lo + out_n).contains(&post) {
+            for pre in in_lo..in_lo + n_pix {
+                edge(pre, w_init, &mut pre_index, &mut weight);
+            }
+            for pre in ihl_lo..ihl_lo + k_inh {
+                edge(pre, -w_fb, &mut pre_index, &mut weight);
+            }
+        } else if (ihl_lo..ihl_lo + k_inh).contains(&post) {
+            for pre in lft_lo..lft_lo + out_n {
+                edge(pre, w_oe, &mut pre_index, &mut weight);
+            }
+        } else if (ihr_lo..ihr_lo + k_inh).contains(&post) {
+            for pre in rgt_lo..rgt_lo + out_n {
+                edge(pre, w_oe, &mut pre_index, &mut weight);
+            }
+        }
+        offsets[post + 1] = pre_index.len() as u32;
+    }
+    let conn = brain::Connectivity { offsets, pre_index, weight };
+    let mut type_id = vec![0u32; n as usize];
+    for t in type_id[ihl_lo..ihl_lo + 2 * k_inh].iter_mut() {
+        *t = 1;
+    }
+
+    let sc = brain::BrainScalars {
+        dt: 1.0, syn_scale: 1.0, tau_syn: 5.0, tau_ou: 5.0,
+        bg_mu: 0.0, bg_sigma: 1.0,
+        plastic: true,
+        tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
+        a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+    };
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x5EE);
+
+    // Retina-encoded cue: a bright vertical bar at a left or right column.
+    let retina = Retina::new(w, h, 18.0);
+    let cue_img = |cue: usize| -> Vec<f32> {
+        let col = if cue == 0 { 1 } else { w - 2 }; // LEFT vs RIGHT column
+        let mut img = vec![0.0f32; w * h];
+        for y in 0..h {
+            img[y * w + col] = 1.0;
+        }
+        img
+    };
+    let bias = 6.0f32;
+    let make_input = |cue: usize, act: Option<usize>| -> Vec<f32> {
+        let mut i_ext = vec![0.0f32; n as usize];
+        retina.encode(&cue_img(cue), &mut i_ext[in_lo..in_lo + n_pix]);
+        if let Some(a) = act {
+            let lo = if a == 0 { lft_lo } else { rgt_lo };
+            for v in i_ext[lo..lo + out_n].iter_mut() {
+                *v += bias;
+            }
+        }
+        i_ext
+    };
+    let out_groups = |counts: &[u32]| -> [u32; 2] {
+        let l: u32 = counts[lft_lo..lft_lo + out_n].iter().sum();
+        let r: u32 = counts[rgt_lo..rgt_lo + out_n].iter().sum();
+        [l, r]
+    };
+    let probe = |cue: usize| -> [u32; 2] {
+        brain.set_i_ext(&make_input(cue, None));
+        brain.set_reward(0.0);
+        brain.reset_counts();
+        brain.step_network(80);
+        out_groups(&brain.read_spike_counts())
+    };
+
+    let before = [probe(0), probe(1)];
+
+    let lesson = AssocLesson::default();
+    let mut rng = Rng::new(0x5EE_D);
+    let trials = 800usize;
+    for t in 0..trials {
+        let cue = t % 2;
+        let act = if rng.f32() < 0.5 { 0 } else { 1 };
+        brain.reset_elig();
+        brain.reset_traces();
+        brain.set_reward(0.0);
+        brain.set_i_ext(&make_input(cue, Some(act)));
+        brain.reset_counts();
+        brain.step_learn(40);
+        let outs = out_groups(&brain.read_spike_counts());
+        let r = lesson.reward(cue, &outs);
+        brain.set_i_ext(&vec![0.0f32; n as usize]);
+        brain.set_reward(r);
+        brain.step_learn(12);
+    }
+    brain.set_reward(0.0);
+
+    let eval = 200usize;
+    let mut ok_count = 0usize;
+    for e in 0..eval {
+        let cue = e % 2;
+        ok_count += (lesson.winner(&probe(cue)) == Some(cue)) as usize;
+    }
+    let after = [probe(0), probe(1)];
+    let pct = 100.0 * ok_count as f32 / eval as f32;
+
+    println!("response (LEFT-group spikes vs RIGHT-group spikes):");
+    println!("  see-LEFT   before L{:<4} R{:<4}  after L{:<4} R{:<4}   (want L>R)", before[0][0], before[0][1], after[0][0], after[0][1]);
+    println!("  see-RIGHT  before L{:<4} R{:<4}  after L{:<4} R{:<4}   (want R>L)", before[1][0], before[1][1], after[1][0], after[1][1]);
+    println!("final reflex accuracy: {}/{} ({:.0}%)", ok_count, eval, pct);
+    let ok = after[0][0] > after[0][1] && after[1][1] > after[1][0] && pct >= 80.0;
+    println!(
+        "verdict: {}",
+        if ok {
+            "PASS — learned to move toward the side it sees"
+        } else {
+            "FAIL — reflex did not form"
+        }
+    );
+}
+
 /// Persistence round-trip: run a plastic network, snapshot it, reload into a
 /// fresh brain, then advance both identically and confirm they stay bit-for-bit
 /// in lock-step — proving save/load preserves dynamics, weights, and RNG.
@@ -717,7 +901,11 @@ fn argmax(v: &[f32]) -> usize {
 
 fn main() {
     let args = parse_args();
-    println!("=== Caine Engine (Phase 0) ===");
+    if args.help {
+        print_usage();
+        return;
+    }
+    println!("=== Caine Engine ===");
     let mut cfg = Config::load(&args.config);
     if let Some(n) = args.n_override {
         cfg.neuron_count = n; // --n overrides config for the live/save/load path
@@ -756,6 +944,10 @@ fn main() {
     }
     if args.snaptest {
         snaptest(&gpu, &cfg);
+        return;
+    }
+    if args.reflextest {
+        reflextest(&gpu, &cfg);
         return;
     }
 
