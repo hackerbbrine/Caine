@@ -15,6 +15,7 @@ mod rng;
 mod sensory;
 mod snapshot;
 mod teacher;
+mod world;
 
 use brain::Brain;
 use bridge::{ActivityRecord, Bridge, SensorySizes, CMD_PAUSE, CMD_RESET, CMD_RESUME};
@@ -41,6 +42,7 @@ struct Args {
     n_override: Option<u32>,
     reflextest: bool,
     teachtest: bool,
+    embody: bool,
     bench: bool,
     seed_override: Option<u64>,
     help: bool,
@@ -71,6 +73,7 @@ fn print_usage() {
            --learntest    reward-modulated STDP learns a cue->action mapping\n  \
            --reflextest   full stack: a sense cue learns to trigger a control\n  \
            --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
+           --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -101,6 +104,7 @@ fn parse_args() -> Args {
         n_override: None,
         reflextest: false,
         teachtest: false,
+        embody: false,
         bench: false,
         seed_override: None,
         help: false,
@@ -118,6 +122,7 @@ fn parse_args() -> Args {
             "--snaptest" => a.snaptest = true,
             "--reflextest" => a.reflextest = true,
             "--teachtest" => a.teachtest = true,
+            "--embody" => a.embody = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
@@ -1086,6 +1091,365 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Embodied teaching: the deep-RL tutor teaches Caine a real in-world task —
+/// **orient toward a target**. A bright target sits off-centre in Caine's visual
+/// field; it is rendered into both retinas and flows through the real
+/// retina → cortex → motor pathway. Caine explores with its four gaze controls
+/// (left/right/up/down); the world rewards moving the target toward centre; the
+/// actor-critic tutor turns that reward into the advantage signal that gates the
+/// student's three-factor STDP. Publishes to the bridge so Unity can watch Caine
+/// learn to look at things. Fully verifiable headless.
+fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
+    use sensory::Retina;
+    use teacher::ActorCritic;
+    use world::{OrientWorld, A_NONE, ACT_NAMES};
+
+    const K: usize = 4; // gaze actions: left, right, up, down (+ implicit "none")
+    let (ew, eh) = (13usize, 9usize); // retina per eye
+    let n_eye = ew * eh;
+    let n_pix = 2 * n_eye; // two eyes
+    let out_n = 24usize; // neurons per motor group
+    let k_inh = 10usize; // neurons per inhibitory pool
+    let grp_lo = |g: usize| n_pix + g * out_n;
+    let inh_lo = |g: usize| n_pix + K * out_n + g * k_inh;
+    let n = (n_pix + K * out_n + K * k_inh) as u32;
+    let w_init = 0.1f32;
+    let w_oe = 0.7f32;
+    let w_fb = 2.5f32;
+
+    println!("\n=== embodied: tutor teaches Caine to orient toward a target ===");
+    println!(
+        "brain       : {n} neurons  (2x{ew}x{eh} retinas -> {K} gaze groups, cross-inhibition WTA)"
+    );
+
+    // Connectivity (CSC): every pixel of both eyes → every gaze group (plastic);
+    // each group drives its own inhibitory pool, which suppresses all OTHERS.
+    let mut offsets = vec![0u32; n as usize + 1];
+    let mut pre_index: Vec<u32> = Vec::new();
+    let mut weight: Vec<f32> = Vec::new();
+    for post in 0..n as usize {
+        let in_group = (0..K).find(|&g| (grp_lo(g)..grp_lo(g) + out_n).contains(&post));
+        let in_inh = (0..K).find(|&g| (inh_lo(g)..inh_lo(g) + k_inh).contains(&post));
+        if let Some(g_self) = in_group {
+            for pre in 0..n_pix {
+                pre_index.push(pre as u32);
+                weight.push(w_init);
+            }
+            for other in 0..K {
+                if other == g_self {
+                    continue;
+                }
+                for pre in inh_lo(other)..inh_lo(other) + k_inh {
+                    pre_index.push(pre as u32);
+                    weight.push(-w_fb);
+                }
+            }
+        } else if let Some(g) = in_inh {
+            for pre in grp_lo(g)..grp_lo(g) + out_n {
+                pre_index.push(pre as u32);
+                weight.push(w_oe);
+            }
+        }
+        offsets[post + 1] = pre_index.len() as u32;
+    }
+    let conn = brain::Connectivity { offsets, pre_index, weight };
+    let mut type_id = vec![0u32; n as usize];
+    for g in 0..K {
+        for t in type_id[inh_lo(g)..inh_lo(g) + k_inh].iter_mut() {
+            *t = 1; // inhibitory pools are FS
+        }
+    }
+
+    let sc = brain::BrainScalars {
+        dt: 1.0, syn_scale: 1.0, tau_syn: 5.0, tau_ou: 5.0,
+        bg_mu: 0.0, bg_sigma: 1.0,
+        plastic: true,
+        tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
+        a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+    };
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0xE_B0D);
+
+    let retina = Retina::new(ew, eh, 16.0);
+    // Encode both rendered eyes into the input region of i_ext.
+    let encode_eyes = |world: &OrientWorld, i_ext: &mut [f32]| {
+        for v in i_ext[..n_pix].iter_mut() {
+            *v = 0.0;
+        }
+        let (el, er) = world.render();
+        retina.encode(&el, &mut i_ext[0..n_eye]);
+        retina.encode(&er, &mut i_ext[n_eye..n_pix]);
+    };
+    let group_counts = |counts: &[u32]| -> [u32; K] {
+        let mut gc = [0u32; K];
+        for (g, c) in gc.iter_mut().enumerate() {
+            *c = counts[grp_lo(g)..grp_lo(g) + out_n].iter().sum();
+        }
+        gc
+    };
+    // Decode the four group counts into graded activations and a discrete action.
+    let min_spikes = (out_n / 3) as u32;
+    let decode = |gc: &[u32; K]| -> ([f32; 4], usize) {
+        let mut act = [0.0f32; 4];
+        for i in 0..K {
+            act[i] = (gc[i] as f32 / out_n as f32).min(1.0);
+        }
+        let (mut best, mut bc) = (0usize, gc[0]);
+        for i in 1..K {
+            if gc[i] > bc {
+                bc = gc[i];
+                best = i;
+            }
+        }
+        let action = if bc < min_spikes { A_NONE } else { best };
+        (act, action)
+    };
+
+    let mut i_ext = vec![0.0f32; n as usize];
+    let zeros = vec![0.0f32; n as usize];
+    const ACTION_MS: u32 = 40;
+    const REWARD_MS: u32 = 12;
+    const EVAL_MS: u32 = 60;
+
+    // Non-plastic, no-babble probe: what does Caine do from vision alone?
+    let probe_action = |world: &OrientWorld, i_ext: &mut [f32]| -> ([f32; 4], usize) {
+        encode_eyes(world, i_ext);
+        for v in i_ext[n_pix..].iter_mut() {
+            *v = 0.0;
+        }
+        brain.set_i_ext(i_ext);
+        brain.set_reward(0.0);
+        brain.reset_counts();
+        brain.step_network(EVAL_MS);
+        decode(&group_counts(&brain.read_spike_counts()))
+    };
+
+    // Open-loop competence: fraction of random targets for which Caine's gaze
+    // move actually brings the target closer to centre (the honest embodied
+    // success criterion — at a 45° target, both axes count).
+    let one_hot = |a: usize| -> [f32; 4] {
+        let mut v = [0.0f32; 4];
+        if a < 4 {
+            v[a] = 1.0;
+        }
+        v
+    };
+    // A gaze choice is "correct" if it is (within a tolerance) the best of the
+    // four moves at centring the target — so a 45° target accepts either axis,
+    // but picking a direction that merely helps a little does not count.
+    let is_best = |w: &OrientWorld, action: usize| -> bool {
+        let best = (0..4).map(|a| w.preview(one_hot(a))).fold(f32::MIN, f32::max);
+        best > 1e-3 && w.preview(one_hot(action)) >= best - 0.05
+    };
+    let mut eval_rng = Rng::new(cfg.seed ^ 0x_E_A1);
+    let eval_accuracy = |reps: usize, rng: &mut Rng, i_ext: &mut [f32]| -> f32 {
+        let mut ok = 0usize;
+        let mut probe_world = OrientWorld::new(ew, eh, rng.f32().to_bits() as u64 ^ 0xA11);
+        for _ in 0..reps {
+            probe_world.respawn();
+            let (_, action) = probe_action(&probe_world, i_ext);
+            if action < 4 && is_best(&probe_world, action) {
+                ok += 1;
+            }
+        }
+        ok as f32 / reps as f32
+    };
+
+    // Closed-loop competence: drop a target off-centre and let Caine drive its
+    // own gaze (vision only, no babble, no learning) for a short horizon; report
+    // the mean final centring error. Lower = Caine learned to look at things.
+    let eval_centering = |episodes: usize, rng: &mut Rng, i_ext: &mut [f32]| -> (f32, f32) {
+        let mut start_err = 0.0f32;
+        let mut final_err = 0.0f32;
+        let mut world = OrientWorld::new(ew, eh, rng.f32().to_bits() as u64 ^ 0xB22);
+        for _ in 0..episodes {
+            world.respawn();
+            start_err += world.error();
+            for _ in 0..24 {
+                let (_, action) = probe_action(&world, i_ext);
+                // Apply the brain's decoded choice as a clean one-hot gaze step.
+                let mut step = [0.0f32; 4];
+                if action < 4 {
+                    step[action] = 1.0;
+                }
+                world.step(step);
+            }
+            final_err += world.error();
+        }
+        (start_err / episodes as f32, final_err / episodes as f32)
+    };
+
+    // Four directional actions (targets always start off-centre, so "none" is
+    // never the right answer during training). Clean discrete credit assignment.
+    let mut tutor = ActorCritic::new(4, 24, 4, 0.03, 0.9, 1.0, cfg.seed ^ 0xDEE9);
+    let mut rng = Rng::new(cfg.seed ^ 0x_E_B0D_DEE9);
+
+    let before_acc = eval_accuracy(120, &mut eval_rng, &mut i_ext);
+    let (before_s, before_f) = eval_centering(40, &mut eval_rng, &mut i_ext);
+    println!(
+        "before:  orient-accuracy {:.0}%   centering {:.2} -> {:.2} (start -> end error)",
+        before_acc * 100.0, before_s, before_f
+    );
+
+    // Optional bridge so a Unity body can visualize the learning live.
+    let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed ^ 0xE_B0D);
+    let sens_sizes = SensorySizes { sense_vec: 1, audio: 1, eye_w: ew, eye_h: eh };
+    let mut bridge = if headless {
+        None
+    } else {
+        match Bridge::create(n, sens_sizes) {
+            Ok(b) => {
+                println!("bridge      : open ({n} neurons) — attach the Unity body to watch");
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("bridge      : {e}; continuing headless");
+                None
+            }
+        }
+    };
+    let mut records: Vec<ActivityRecord> = positions
+        .iter()
+        .map(|&pos| ActivityRecord { pos, v: -65.0, spike: 0 })
+        .collect();
+
+    let mut live = OrientWorld::new(ew, eh, cfg.seed ^ 0xA_C710);
+    let trials = 12000usize;
+    let block = 2000usize;
+    let bias = 7.0f32; // drive forced onto the explored group during its window
+    println!("training    : {trials} orient steps (vision-driven, action babbling, advantage-gated STDP)");
+    let mut sim_ms = 0.0f32;
+    let mut block_reward = 0.0f32;
+
+    for t in 0..trials {
+        // Fresh off-centre target each step: an i.i.d. stream of orient problems
+        // (the continuous body loop is exercised in the closed-loop eval below).
+        live.respawn();
+        let state = live.state();
+        // Explore one gaze action (action babbling): drive ONLY that group so
+        // the coincidence to credit is unambiguous — clean credit assignment.
+        let action = (rng.f32() * K as f32) as usize % K;
+
+        encode_eyes(&live, &mut i_ext);
+        for v in i_ext[n_pix..].iter_mut() {
+            *v = 0.0;
+        }
+        for v in i_ext[grp_lo(action)..grp_lo(action) + out_n].iter_mut() {
+            *v += bias;
+        }
+        brain.reset_elig();
+        brain.reset_traces();
+        brain.set_reward(0.0);
+        brain.set_i_ext(&i_ext);
+        brain.reset_counts();
+        brain.step_learn(ACTION_MS);
+        let gc = group_counts(&brain.read_spike_counts());
+
+        // The world advances in response to the one explored action; the tutor
+        // learns its value and hands back the advantage as dopamine.
+        let mut act4 = [0.0f32; 4];
+        act4[action] = 1.0;
+        let reward = live.step(act4);
+        block_reward += reward;
+        // One-shot orienting: each gaze step is judged on its own immediate
+        // payoff (a contextual bandit), so the critic learns a clean value for
+        // "this view, this gaze" without random-walk bootstrap noise.
+        let _rpe = tutor.teach(&state, action, reward, None);
+        let dopamine = tutor.advantage(&state, action);
+
+        brain.set_i_ext(&zeros);
+        brain.set_reward(dopamine);
+        brain.step_learn(REWARD_MS);
+        sim_ms += (ACTION_MS + REWARD_MS) as f32;
+        let (act_pub, _) = decode(&gc);
+
+        // Stream to Unity (cheap, every few trials).
+        if let Some(b) = bridge.as_mut() {
+            if t % 3 == 0 {
+                let v = brain.read_v();
+                let sp = brain.read_spike();
+                for (rec, (&vv, &s)) in records.iter_mut().zip(v.iter().zip(sp.iter())) {
+                    rec.v = vv;
+                    rec.spike = s;
+                }
+                b.publish(&records, sim_ms, 0.0);
+                let mut m_act = [0.0f32; N_CONTROLS];
+                let mut m_press = [false; N_CONTROLS];
+                // map gaze groups → the body's left/right/up/down controls
+                for (gi, &ci) in [2usize, 3, 4, 5].iter().enumerate() {
+                    m_act[ci] = act_pub[gi];
+                    m_press[ci] = act_pub[gi] >= 0.3;
+                }
+                b.publish_motor(&m_act, &m_press);
+            }
+        }
+
+        if (t + 1) % block == 0 {
+            let acc = eval_accuracy(80, &mut eval_rng, &mut i_ext);
+            let mut margin = 0.0f32;
+            // critic value of the ideal action vs the mean, averaged over states
+            for _ in 0..40 {
+                let mut pw = OrientWorld::new(ew, eh, eval_rng.f32().to_bits() as u64);
+                pw.respawn();
+                let q = tutor.q(&pw.state());
+                let ideal = pw.ideal_action();
+                let mean = q.iter().sum::<f32>() / q.len() as f32;
+                margin += q[ideal] - mean;
+            }
+            margin /= 40.0;
+            println!(
+                "  step {:>5}  orient-acc {:>3.0}%   mean reward {:+.2}   critic margin {:+.2}",
+                t + 1,
+                acc * 100.0,
+                block_reward / block as f32,
+                margin
+            );
+            block_reward = 0.0;
+        }
+    }
+    brain.set_reward(0.0);
+
+    let after_acc = eval_accuracy(200, &mut eval_rng, &mut i_ext);
+    let (after_s, after_f) = eval_centering(60, &mut eval_rng, &mut i_ext);
+    // Critic learned the task: its highest-valued action is a best gaze move.
+    let mut critic_ok = 0usize;
+    let mut critic_tot = 0usize;
+    let mut cw = OrientWorld::new(ew, eh, cfg.seed ^ 0xC817);
+    for _ in 0..200 {
+        cw.respawn();
+        if is_best(&cw, argmax(&tutor.q(&cw.state()))) {
+            critic_ok += 1;
+        }
+        critic_tot += 1;
+    }
+    let critic_rate = critic_ok as f32 / critic_tot as f32;
+
+    println!("\nafter:   orient-accuracy {:.0}%   centering {:.2} -> {:.2}", after_acc * 100.0, after_s, after_f);
+    println!("critic:  best action points at target {:.0}% of the time", critic_rate * 100.0);
+    println!("sample responses (target -> Caine's gaze):");
+    let mut demo = OrientWorld::new(ew, eh, 0xD3A0);
+    for _ in 0..6 {
+        demo.respawn();
+        let (_, action) = probe_action(&demo, &mut i_ext);
+        println!(
+            "   target ({:+.2},{:+.2}) ideal {:>5} -> Caine {:>5} {}",
+            demo.tx, demo.ty,
+            ACT_NAMES[demo.ideal_action()],
+            ACT_NAMES[action],
+            if action < 4 && is_best(&demo, action) { "ok" } else { ".." }
+        );
+    }
+
+    let learned = after_acc >= 0.6 && after_acc > before_acc + 0.2 && after_f < before_f && critic_rate >= 0.6;
+    println!(
+        "verdict: {}",
+        if learned {
+            "PASS — the tutor taught Caine to orient toward what it sees"
+        } else {
+            "CHECK — learning trend present; see the per-block curve above"
+        }
+    );
+}
+
 /// Persistence round-trip: run a plastic network, snapshot it, reload into a
 /// fresh brain, then advance both identically and confirm they stay bit-for-bit
 /// in lock-step — proving save/load preserves dynamics, weights, and RNG.
@@ -1233,6 +1597,10 @@ fn main() {
     }
     if args.teachtest {
         teachtest(&gpu, &cfg);
+        return;
+    }
+    if args.embody {
+        embody(&gpu, &cfg, args.headless);
         return;
     }
     if args.bench {

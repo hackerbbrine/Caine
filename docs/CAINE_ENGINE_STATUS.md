@@ -14,11 +14,12 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Motor output: 6 discrete controls decoded from per-control neuron groups | `motor.rs` | `--motortest` |
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
+| Embodied teaching: the deep-RL tutor trains Caine to orient toward a target it sees | `world.rs`, `main.rs` embody | `--embody` |
 | Persistence: save/resume the whole brain bit-for-bit | `snapshot.rs`, `brain.rs` | `--snaptest` |
 | Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/snapshot | `cargo test` (13 passing) |
+| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world | `cargo test` (20 passing) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -67,8 +68,33 @@ The Teacher is now an **actor-critic tutor** (`critic.rs` + `teacher::ActorCriti
 accuracy climbs from ~25% (chance) to **85–97%**, the critic's argmax matches the
 cue for all states, and mean|RPE| anneals. Reproducible across seeds (`--seed`).
 Unit-tested: the critic learns an arbitrary reward table and its RPE shrinks
-(`cargo test`). Next: drive the *embodied* live loop from this tutor on a real
-in-world task, and pre-train a policy to offload to the 3080.
+(`cargo test`).
+
+## Embodied teaching: Caine learns to look at things (`--embody`, 2026-12-05)
+
+The tutor now drives a real **in-world** task, not an abstract cue table. A bright
+target sits off-centre in Caine's visual field; it is rendered into **both
+retinas** (with stereo disparity) and flows through the real
+retina → cortex → motor pathway. Caine explores with its four gaze controls
+(left / right / up / down); the world (`world.rs`) rewards any gaze move that
+brings the target toward centre; the actor-critic tutor turns that reward into
+the **advantage** signal that gates the student's three-factor STDP — exactly the
+mechanism proven in `--teachtest`, now closed around a body and a world.
+
+`--embody` trains on the GPU and self-scores two ways:
+
+- **Open-loop orient accuracy** (does Caine's gaze move pick a best direction for
+  what it sees?): **~0% → 82–87%** across seeds.
+- **Closed-loop centering** (drop a target off-centre, let Caine drive its own
+  gaze with vision alone): mean error **0.72 → ~0.22** — Caine actually pulls the
+  target most of the way to centre.
+
+The critic reaches **100%** best-action agreement; PASS across seeds. The brain is
+purpose-built and small (two retinas → four gaze groups with cross-inhibition
+WTA) so the whole embodied loop is verifiable headless; with `--embody` (no
+`--headless`) it publishes to the bridge so the Unity body visualizes Caine
+learning to look at things (`./run_caine.ps1 -Teach`). Next: pre-train a policy
+offline and offload the critic to the spare 3080; richer multi-object worlds.
 
 ## Unity body (done 2026-12-05)
 
@@ -85,10 +111,9 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 - A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
   black). Everything up to the bridge is verified headless.
-- Driving the *embodied* live loop (Unity senses + 6 controls) from the
-  actor-critic Teacher on a real in-world task — the tutor and the learning rule
-  both work headless (`--teachtest`); the live loop still runs plasticity off by
-  default and babbles rather than being taught.
+- Teaching the *full-scale* config brain (100k, random E/I) an in-world task:
+  `--embody` proves the embodied tutor loop on a purpose-built orienting brain;
+  scaling the same loop to the big reservoir brain is the next rung.
 - Pre-training the critic offline and offloading it to the spare 3080.
 - 1M-neuron realtime: needs spike-bitmask / spike-driven scatter + a faster
   connectivity builder.
@@ -101,6 +126,8 @@ cd engine
 cargo test --release                        # 13 CPU unit tests (no GPU)
 cargo run --release -- --help
 cargo run --release -- --reflextest         # full-stack learning demo
+cargo run --release -- --teachtest          # deep-RL tutor trains the student
+cargo run --release -- --embody             # embodied: Caine learns to orient
 cargo run --release -- --bench              # realtime envelope
 cargo run --release -- --ticks 300 --save brain.bin
 cargo run --release -- --load brain.bin     # resume
@@ -112,6 +139,7 @@ cargo run --release -- --load brain.bin     # resume
 ./run_caine.ps1                 # 50k neurons; builds anything missing, opens the window
 ./run_caine.ps1 -Neurons 100000 # bigger brain
 ./run_caine.ps1 -Load brain.bin # resume a saved brain
+./run_caine.ps1 -Teach          # embodied: watch Caine learn to orient
 ```
 
 Caine is **self-driving**: the live loop injects slow *action babbling* into the

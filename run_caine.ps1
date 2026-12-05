@@ -3,10 +3,12 @@
   over the shared-memory bridge.
 
   Usage (from the repo root):
-      ./run_caine.ps1                 # 50k neurons, fresh brain
+      ./run_caine.ps1                 # 50k neurons, fresh brain (babbling)
       ./run_caine.ps1 -Neurons 100000 # bigger brain
       ./run_caine.ps1 -Load brain.bin # resume a saved brain
       ./run_caine.ps1 -Save brain.bin # save the brain when it exits
+      ./run_caine.ps1 -Teach          # embodied: watch Caine learn to orient
+                                       #   toward a target (deep-RL tutor)
 
   Starts engine.exe (which creates the bridge), waits for the bridge to appear,
   then launches the built Unity player. Closing the player stops the engine.
@@ -15,6 +17,7 @@ param(
     [int]$Neurons = 50000,
     [string]$Load = "",
     [string]$Save = "",
+    [switch]$Teach,
     [switch]$Rebuild
 )
 
@@ -52,10 +55,18 @@ if ($Rebuild -or -not (Test-Path $playerExe)) {
 if (Test-Path $bridge) { Remove-Item $bridge -Force }
 
 # 4. Start the engine
-$engineArgs = @("--n", $Neurons)
-if ($Load) { $engineArgs += @("--load", $Load) }
-if ($Save) { $engineArgs += @("--save", $Save) }
-Write-Host "[run] starting engine: $Neurons neurons..." -ForegroundColor Green
+if ($Teach) {
+    # Embodied teaching loop: the deep-RL tutor trains Caine to orient toward a
+    # target. Its brain is purpose-built (small), so -Neurons/-Load/-Save are
+    # not used here.
+    $engineArgs = @("--embody")
+    Write-Host "[run] starting engine: embodied teaching (orient-to-target)..." -ForegroundColor Green
+} else {
+    $engineArgs = @("--n", $Neurons)
+    if ($Load) { $engineArgs += @("--load", $Load) }
+    if ($Save) { $engineArgs += @("--save", $Save) }
+    Write-Host "[run] starting engine: $Neurons neurons..." -ForegroundColor Green
+}
 $engine = Start-Process -FilePath $engineExe -ArgumentList $engineArgs -PassThru
 
 # 5. Wait for the bridge (engine builds connectivity first)
