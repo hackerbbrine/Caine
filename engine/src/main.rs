@@ -13,10 +13,11 @@ mod rng;
 mod sensory;
 
 use brain::Brain;
-use bridge::{ActivityRecord, Bridge, CMD_PAUSE, CMD_RESET, CMD_RESUME};
+use bridge::{ActivityRecord, Bridge, SensorySizes, CMD_PAUSE, CMD_RESET, CMD_RESUME};
 use config::Config;
 use gpu::Gpu;
 use rng::Rng;
+use sensory::{SensoryLayout, SensorySystem, SyntheticSenses};
 use std::time::{Duration, Instant};
 
 struct Args {
@@ -26,6 +27,7 @@ struct Args {
     selftest: bool,
     nettest: bool,
     sensetest: bool,
+    regiontest: bool,
     n_override: Option<u32>,
 }
 
@@ -37,6 +39,7 @@ fn parse_args() -> Args {
         selftest: false,
         nettest: false,
         sensetest: false,
+        regiontest: false,
         n_override: None,
     };
     let mut it = std::env::args().skip(1);
@@ -46,6 +49,7 @@ fn parse_args() -> Args {
             "--selftest" => a.selftest = true,
             "--nettest" => a.nettest = true,
             "--sensetest" => a.sensetest = true,
+            "--regiontest" => a.regiontest = true,
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
@@ -256,6 +260,78 @@ fn sensetest(gpu: &Gpu) {
     );
 }
 
+/// Phase 2 part 2: drive the full sensory layout with synthetic stimuli on a
+/// quiet brain and confirm every cortical input region lights up while the
+/// interior (unstimulated) stays silent. Proves the live wiring routes each
+/// sense into its own neuron population.
+fn regiontest(gpu: &Gpu, cfg: &Config) {
+    println!("\n=== sensory region routing (synthetic drive, quiet brain) ===");
+    let layout = SensoryLayout::new(
+        cfg.sense_vec_n as usize,
+        cfg.audio_channels as usize,
+        cfg.eye_w as usize,
+        cfg.eye_h as usize,
+    );
+    let interior = 256usize;
+    let n = (layout.total + interior) as u32;
+    let type_id = vec![0u32; n as usize]; // all RS, empty connectivity, no bg noise
+    let conn = brain::Connectivity::empty(n as usize);
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, brain::BrainScalars::quiet(cfg.dt_ms), cfg.seed);
+
+    let mut senses = SensorySystem::new(layout, cfg.audio_fs, cfg.sense_amp);
+    let mut synth = SyntheticSenses::new(cfg.audio_fs, cfg.audio_window as usize, cfg.eye_w as usize, cfg.eye_h as usize);
+    let mut i_ext = vec![0.0f32; n as usize];
+
+    let frames = 400u32;
+    let steps = 5u32; // ms per frame
+    let mut t = 0.0f32;
+    for _ in 0..frames {
+        let raw = synth.generate(t);
+        senses.fill_i_ext(&raw, &mut i_ext);
+        brain.set_i_ext(&i_ext);
+        brain.step(steps);
+        t += (steps * 1) as f32 * cfg.dt_ms;
+    }
+    let counts = brain.read_spike_counts();
+    let region_spikes = |r: sensory::Region| -> u64 {
+        counts[r.start..r.end()].iter().map(|&c| c as u64).sum()
+    };
+    let region_active = |r: sensory::Region| -> usize {
+        counts[r.start..r.end()].iter().filter(|&&c| c > 0).count()
+    };
+    let interior_spikes: u64 = counts[layout.total..n as usize].iter().map(|&c| c as u64).sum();
+
+    let regions = [
+        ("sense_vec", layout.sense_vec),
+        ("audio    ", layout.audio),
+        ("eye_l    ", layout.eye_l),
+        ("eye_r    ", layout.eye_r),
+    ];
+    let mut all_fired = true;
+    for (name, r) in regions {
+        let sp = region_spikes(r);
+        let act = region_active(r);
+        if sp == 0 {
+            all_fired = false;
+        }
+        println!(
+            "  {name}: {:>4}/{:<4} neurons active   {:>7} spikes",
+            act, r.len, sp
+        );
+    }
+    println!("  interior : {interior} neurons unstimulated   {interior_spikes} spikes");
+    println!(
+        "verdict: {}",
+        if all_fired && interior_spikes == 0 {
+            "PASS — every sense drives its own region; interior silent"
+        } else if all_fired {
+            "CHECK — regions fire but interior leaked spikes"
+        } else {
+            "FAIL — a sensory region stayed dark"
+        }
+    );
+}
+
 fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for i in 1..v.len() {
@@ -290,6 +366,10 @@ fn main() {
         sensetest(&gpu);
         return;
     }
+    if args.regiontest {
+        regiontest(&gpu, &cfg);
+        return;
+    }
 
     let n = cfg.neuron_count as usize;
     let positions = scatter_positions(n, cfg.volume_radius, cfg.seed);
@@ -313,11 +393,45 @@ fn main() {
         cfg.seed,
     );
 
+    // Sensory system: partition the first slice of neurons into cortical regions
+    // and build the encoders that drive them. Synthetic stimuli stand in for
+    // Unity until the body/world exist.
+    let layout = SensoryLayout::new(
+        cfg.sense_vec_n as usize,
+        cfg.audio_channels as usize,
+        cfg.eye_w as usize,
+        cfg.eye_h as usize,
+    );
+    if layout.total > n {
+        eprintln!(
+            "warning: sensory input ({}) exceeds neuron_count ({}); senses truncated",
+            layout.total, n
+        );
+    }
+    println!(
+        "senses      : input {} neurons  (sense {} | audio {} | eyes 2x{}x{})",
+        layout.total, cfg.sense_vec_n, cfg.audio_channels, cfg.eye_w, cfg.eye_h
+    );
+    let mut senses = SensorySystem::new(layout, cfg.audio_fs, cfg.sense_amp);
+    let mut synth = SyntheticSenses::new(
+        cfg.audio_fs,
+        cfg.audio_window as usize,
+        cfg.eye_w as usize,
+        cfg.eye_h as usize,
+    );
+    let sens_sizes = SensorySizes {
+        sense_vec: cfg.sense_vec_n as usize,
+        audio: cfg.audio_window as usize,
+        eye_w: cfg.eye_w as usize,
+        eye_h: cfg.eye_h as usize,
+    };
+    let mut i_ext = vec![0.0f32; n];
+
     let mut bridge = if args.headless {
         println!("mode        : headless (no bridge)");
         None
     } else {
-        match Bridge::create(cfg.neuron_count) {
+        match Bridge::create(cfg.neuron_count, sens_sizes) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("bridge      : failed ({e}); continuing headless");
@@ -361,6 +475,15 @@ fn main() {
 
         if !paused {
             sim_time_ms += cfg.dt_ms * cfg.steps_per_tick as f32;
+
+            // Senses: prefer fresh data from Unity, else synthetic stimuli.
+            let raw = bridge
+                .as_mut()
+                .and_then(|b| b.read_senses())
+                .unwrap_or_else(|| synth.generate(sim_time_ms));
+            senses.fill_i_ext(&raw, &mut i_ext);
+            brain.set_i_ext(&i_ext);
+
             // Real GPU brain: advance, then read membrane potential + spikes.
             brain.step_network(cfg.steps_per_tick);
             let v = brain.read_v();

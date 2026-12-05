@@ -27,6 +27,17 @@ pub struct Config {
     pub w_exc: f32,         // excitatory synapse weight (positive)
     pub w_inh: f32,         // inhibitory synapse weight magnitude (applied negative)
     pub stdp_enabled: bool,
+
+    // ── Phase 2 senses ─────────────────────────────────────────────────
+    // Input neurons occupy the first slice of the population, partitioned into
+    // cortical regions by SensoryLayout. The remainder is interior brain.
+    pub sense_vec_n: u32,    // raycast distances + self-state (population-coded)
+    pub audio_channels: u32, // cochlea bands -> auditory cortex
+    pub eye_w: u32,          // retina width  (per eye)
+    pub eye_h: u32,          // retina height (per eye)
+    pub audio_fs: f32,       // audio sample rate fed to the cochlea
+    pub audio_window: u32,   // samples per tick the cochlea integrates
+    pub sense_amp: f32,      // input current scale (drive strength into i_ext)
 }
 
 impl Default for Config {
@@ -52,6 +63,14 @@ impl Default for Config {
             w_exc: 0.5,
             w_inh: 3.0,
             stdp_enabled: false,
+
+            sense_vec_n: 128,
+            audio_channels: 32,
+            eye_w: 32,
+            eye_h: 32,
+            audio_fs: 16000.0,
+            audio_window: 256,
+            sense_amp: 8.0,
         }
     }
 }

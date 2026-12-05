@@ -6,18 +6,28 @@
 //!   0x08 u32 tick_counter        0x1C u32 reserved
 //!   0x0C u32 flags               0x20 f32 sim_time_ms
 //!   0x10 u32 neuron_count        0x24 f32 wall_dt_ms
+//!   0x28 u32 sensory_region_offset  0x2C u32 sense_vec_floats
+//!   0x30 u32 audio_samples          0x34 u32 eye_w   0x38 u32 eye_h
 //!   0x80 u32 command (Unity→engine)   0x84 f32[8] params
 //!   activity buffer 0, then activity buffer 1 (neuron_count records each)
+//!   sensory region (Unity→engine, protocol v2):
+//!     +0  u32 valid (Unity sets 1 when fresh; engine reads & clears)
+//!     +4  f32 sense_vec[sense_vec_floats]
+//!     ..  f32 audio[audio_samples]
+//!     ..  f32 eye_l[eye_w*eye_h]   f32 eye_r[eye_w*eye_h]
 //!
 //! Sync is flag-based (newest-wins): engine writes the non-fresh buffer, then
 //! atomically flips write_buffer_index and bumps tick_counter. Unity always
 //! reads the buffer named by write_buffer_index. No OS semaphores needed.
+//! Senses flow the other way: Unity writes the sensory region and sets valid=1;
+//! the engine consumes it each tick, falling back to synthetic stimuli if none.
 
+use crate::sensory::RawSenses;
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
 pub const MAGIC: u32 = 0x4341_494E; // "CAIN"
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 
 const HEADER_SIZE: usize = 128; // 0x80
 const CONTROL_SIZE: usize = 64;
@@ -33,6 +43,11 @@ const O_STRIDE: usize = 0x14;
 const O_WBUF: usize = 0x18;
 const O_SIMT: usize = 0x20;
 const O_WDT: usize = 0x24;
+const O_SENS_OFF: usize = 0x28;
+const O_SENS_VEC: usize = 0x2C;
+const O_SENS_AUD: usize = 0x30;
+const O_SENS_EW: usize = 0x34;
+const O_SENS_EH: usize = 0x38;
 const O_COMMAND: usize = 0x80;
 
 pub const FLAG_ENGINE_ALIVE: u32 = 1 << 0;
@@ -51,19 +66,40 @@ pub struct ActivityRecord {
     pub spike: u32,
 }
 
+/// Sizes of the Unity→engine sensory region (floats per field).
+#[derive(Clone, Copy)]
+pub struct SensorySizes {
+    pub sense_vec: usize, // population-coded scalars (we use [0] for now)
+    pub audio: usize,     // audio samples per window
+    pub eye_w: usize,
+    pub eye_h: usize,
+}
+impl SensorySizes {
+    fn eye(&self) -> usize {
+        self.eye_w * self.eye_h
+    }
+    /// bytes: valid(u32) + sense_vec + audio + eye_l + eye_r
+    fn bytes(&self) -> usize {
+        4 + 4 * (self.sense_vec + self.audio + 2 * self.eye())
+    }
+}
+
 pub struct Bridge {
     mmap: MmapMut,
     neuron_count: u32,
     act_off: [usize; 2],
     act_bytes: usize,
     next_buf: usize, // which buffer the engine writes next
+    sens_off: usize, // byte offset of the sensory region
+    sens: SensorySizes,
 }
 
 impl Bridge {
-    pub fn create(neuron_count: u32) -> std::io::Result<Bridge> {
+    pub fn create(neuron_count: u32, sens: SensorySizes) -> std::io::Result<Bridge> {
         let n = neuron_count as usize;
         let act_bytes = n * REC_SIZE;
-        let total = HEADER_SIZE + CONTROL_SIZE + 2 * act_bytes;
+        let sens_off = HEADER_SIZE + CONTROL_SIZE + 2 * act_bytes;
+        let total = sens_off + sens.bytes();
 
         let path = std::env::temp_dir().join("caine_bridge.shm");
         let file = OpenOptions::new()
@@ -84,6 +120,8 @@ impl Bridge {
             act_off: [act0, act1],
             act_bytes,
             next_buf: 0,
+            sens_off,
+            sens,
         };
 
         b.put_u32(O_MAGIC, MAGIC);
@@ -93,7 +131,13 @@ impl Bridge {
         b.put_u32(O_NCOUNT, neuron_count);
         b.put_u32(O_STRIDE, REC_SIZE as u32);
         b.put_u32(O_WBUF, 0);
+        b.put_u32(O_SENS_OFF, sens_off as u32);
+        b.put_u32(O_SENS_VEC, sens.sense_vec as u32);
+        b.put_u32(O_SENS_AUD, sens.audio as u32);
+        b.put_u32(O_SENS_EW, sens.eye_w as u32);
+        b.put_u32(O_SENS_EH, sens.eye_h as u32);
         b.put_u32(O_COMMAND, CMD_NONE);
+        b.put_u32(sens_off, 0); // senses not yet valid
         b.mmap.flush().ok();
 
         println!(
@@ -116,6 +160,34 @@ impl Bridge {
     #[inline]
     fn get_u32(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.mmap[off..off + 4].try_into().unwrap())
+    }
+    #[inline]
+    fn get_f32(&self, off: usize) -> f32 {
+        f32::from_le_bytes(self.mmap[off..off + 4].try_into().unwrap())
+    }
+    #[inline]
+    fn get_f32_vec(&self, off: usize, n: usize) -> Vec<f32> {
+        (0..n).map(|i| self.get_f32(off + 4 * i)).collect()
+    }
+
+    /// Consume senses written by Unity, if any (clears the valid flag).
+    /// Returns None when no fresh senses are present — caller uses synthetic input.
+    pub fn read_senses(&mut self) -> Option<RawSenses> {
+        let base = self.sens_off;
+        if self.get_u32(base) != 1 {
+            return None;
+        }
+        let s = self.sens;
+        let mut off = base + 4;
+        let sense_value = if s.sense_vec > 0 { self.get_f32(off) } else { 0.0 };
+        off += 4 * s.sense_vec;
+        let audio = self.get_f32_vec(off, s.audio);
+        off += 4 * s.audio;
+        let eye_l = self.get_f32_vec(off, s.eye());
+        off += 4 * s.eye();
+        let eye_r = self.get_f32_vec(off, s.eye());
+        self.put_u32(base, 0); // consumed
+        Some(RawSenses { sense_value, audio, eye_l, eye_r })
     }
 
     /// Read (and clear) a pending command from Unity.

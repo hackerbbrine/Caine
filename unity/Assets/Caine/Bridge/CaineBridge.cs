@@ -1,7 +1,14 @@
 // Caine Engine ↔ Unity shared-memory bridge client (reader).
-// Matches engine/src/bridge.rs protocol v1. File-backed mmap at
+// Matches engine/src/bridge.rs protocol v2. File-backed mmap at
 // %TEMP%/caine_bridge.shm. Newest-wins: always read the buffer named by
 // write_buffer_index.
+//
+// v2 adds a Unity→engine sensory region after the two activity buffers; its
+// byte offset and field sizes are in the header (O_SENS_OFF 0x28, sense_vec
+// 0x2C, audio 0x30, eye_w 0x34, eye_h 0x38). To feed real senses, write the
+// region (sense_vec floats, audio samples, eye_l, eye_r) and set its leading
+// u32 to 1; the engine consumes and clears it each tick. Activity-read path is
+// unchanged from v1. (Senses writer not yet implemented here.)
 //
 // NOTE: written against the verified protocol but not yet run inside Unity
 // (Unity not installed in the dev environment). Verify on first Unity launch.

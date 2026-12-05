@@ -23,3 +23,14 @@ syn_scale      = 1.0
 w_exc          = 0.5
 w_inh          = 3.0
 stdp_enabled   = false
+
+# ── Phase 2 senses ────────────────────────────────
+# Input neurons = first (sense_vec_n + audio_channels + 2*eye_w*eye_h) of the
+# population, routed into cortical regions by SensoryLayout.
+sense_vec_n    = 128      # raycast distances / self-state (population-coded)
+audio_channels = 32       # cochlea bands -> auditory cortex
+eye_w          = 32       # retina width  (per eye)
+eye_h          = 32       # retina height (per eye)
+audio_fs       = 16000.0  # audio sample rate into the cochlea
+audio_window   = 256      # samples per tick the cochlea integrates
+sense_amp      = 8.0      # sensory drive strength (into i_ext)

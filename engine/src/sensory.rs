@@ -164,3 +164,157 @@ impl Retina {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SensoryLayout: the input neurons are the first slice of the population,
+// partitioned into cortical regions. Each region is a half-open index range
+// [start, end) into the neuron arrays, so the encoders write straight into the
+// matching slice of i_ext. The remainder of the population is interior brain.
+// ─────────────────────────────────────────────────────────────────────────────
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub start: usize,
+    pub len: usize,
+}
+impl Region {
+    #[inline]
+    pub fn end(&self) -> usize {
+        self.start + self.len
+    }
+    #[inline]
+    pub fn slice<'a>(&self, buf: &'a mut [f32]) -> &'a mut [f32] {
+        &mut buf[self.start..self.start + self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SensoryLayout {
+    pub sense_vec: Region, // raycast distances / self-state
+    pub audio: Region,     // cochlea bands → auditory cortex
+    pub eye_l: Region,     // left retina  (w*h, row-major)
+    pub eye_r: Region,     // right retina (w*h, row-major)
+    pub eye_w: usize,
+    pub eye_h: usize,
+    pub total: usize, // total input neurons (first `total` indices)
+}
+
+impl SensoryLayout {
+    pub fn new(sense_vec_n: usize, audio_channels: usize, eye_w: usize, eye_h: usize) -> Self {
+        let eye = eye_w * eye_h;
+        let mut cur = 0usize;
+        let mut take = |n: usize| {
+            let r = Region { start: cur, len: n };
+            cur += n;
+            r
+        };
+        let sense_vec = take(sense_vec_n);
+        let audio = take(audio_channels);
+        let eye_l = take(eye);
+        let eye_r = take(eye);
+        SensoryLayout { sense_vec, audio, eye_l, eye_r, eye_w, eye_h, total: cur }
+    }
+}
+
+// Raw sense data as it will arrive from Unity (or synthetic stimuli for now).
+pub struct RawSenses {
+    pub sense_value: f32, // single population-coded scalar (e.g. nearest obstacle)
+    pub audio: Vec<f32>,  // mono audio window
+    pub eye_l: Vec<f32>,  // grayscale [0,1], row-major, len = eye_w*eye_h
+    pub eye_r: Vec<f32>,
+}
+
+// Owns the encoders sized to a layout and writes raw senses into i_ext.
+pub struct SensorySystem {
+    pub layout: SensoryLayout,
+    sense_coder: PopulationCoder,
+    cochlea: Cochlea,
+    retina: Retina,
+}
+
+impl SensorySystem {
+    pub fn new(layout: SensoryLayout, audio_fs: f32, amp: f32) -> Self {
+        let sense_coder = PopulationCoder::new(layout.sense_vec.len, 0.06, amp);
+        let cochlea = Cochlea::new(layout.audio.len.max(1), 100.0, audio_fs * 0.45, audio_fs, amp);
+        let retina = Retina::new(layout.eye_w, layout.eye_h, amp);
+        SensorySystem { layout, sense_coder, cochlea, retina }
+    }
+
+    /// Clear the input region of i_ext, then encode every sense into its region.
+    /// Interior neurons (index >= layout.total) are left untouched.
+    pub fn fill_i_ext(&mut self, s: &RawSenses, i_ext: &mut [f32]) {
+        let clear = self.layout.total.min(i_ext.len());
+        for v in i_ext[..clear].iter_mut() {
+            *v = 0.0;
+        }
+        let l = self.layout;
+        self.sense_coder.encode(s.sense_value, l.sense_vec.slice(i_ext));
+        self.cochlea.encode(&s.audio, l.audio.slice(i_ext));
+        if s.eye_l.len() == l.eye_l.len {
+            self.retina.encode(&s.eye_l, l.eye_l.slice(i_ext));
+        }
+        if s.eye_r.len() == l.eye_r.len {
+            self.retina.encode(&s.eye_r, l.eye_r.slice(i_ext));
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Synthetic stimuli: until Unity is wired in, drive the senses with moving,
+// time-varying patterns so the cortical regions visibly track their input.
+// ─────────────────────────────────────────────────────────────────────────────
+pub struct SyntheticSenses {
+    pub fs: f32,
+    pub window: usize,
+    pub w: usize,
+    pub h: usize,
+    phase: f32, // audio phase accumulator (continuous across windows)
+}
+
+impl SyntheticSenses {
+    pub fn new(fs: f32, window: usize, w: usize, h: usize) -> Self {
+        SyntheticSenses { fs, window, w, h, phase: 0.0 }
+    }
+
+    pub fn generate(&mut self, t_ms: f32) -> RawSenses {
+        let t = t_ms / 1000.0;
+
+        // scalar sweeps slowly over [0,1]
+        let sense_value = 0.5 + 0.45 * (0.3 * t * std::f32::consts::TAU).sin();
+
+        // tone whose frequency glides between 300 Hz and 3 kHz
+        let freq = 300.0 + 1350.0 * (1.0 + (0.5 * t * std::f32::consts::TAU).sin());
+        let dphi = std::f32::consts::TAU * freq / self.fs;
+        let mut audio = Vec::with_capacity(self.window);
+        for _ in 0..self.window {
+            audio.push(self.phase.sin());
+            self.phase += dphi;
+            if self.phase > std::f32::consts::TAU {
+                self.phase -= std::f32::consts::TAU;
+            }
+        }
+
+        // a bright spot circling the visual field; right eye lags (stereo disparity)
+        let eye_l = moving_spot(self.w, self.h, t, 0.0);
+        let eye_r = moving_spot(self.w, self.h, t, 0.15);
+        RawSenses { sense_value, audio, eye_l, eye_r }
+    }
+}
+
+fn moving_spot(w: usize, h: usize, t: f32, lag: f32) -> Vec<f32> {
+    let mut img = vec![0.0f32; w * h];
+    let ang = (0.4 * (t - lag) * std::f32::consts::TAU) % std::f32::consts::TAU;
+    let cx = (w as f32 - 1.0) * 0.5 * (1.0 + 0.7 * ang.cos());
+    let cy = (h as f32 - 1.0) * 0.5 * (1.0 + 0.7 * ang.sin());
+    // Sharp point: on-centre retinal cells detect local bright spots / edges,
+    // so a tight spot gives strong contrast (a smooth blob is near-invisible).
+    let sigma = 0.9f32;
+    let two_s2 = 2.0 * sigma * sigma;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            img[y * w + x] = (-(dx * dx + dy * dy) / two_s2).exp();
+        }
+    }
+    img
+}
