@@ -39,6 +39,7 @@ struct Args {
     load: Option<String>,
     n_override: Option<u32>,
     reflextest: bool,
+    bench: bool,
     help: bool,
 }
 
@@ -56,7 +57,8 @@ fn print_usage() {
            --motortest    each of the 6 controls decodes from its own group\n  \
            --learntest    reward-modulated STDP learns a cue->action mapping\n  \
            --reflextest   full stack: a sense cue learns to trigger a control\n  \
-           --snaptest     save/load round-trip is bit-for-bit identical\n\n\
+           --snaptest     save/load round-trip is bit-for-bit identical\n  \
+           --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
            --config <path>  config TOML (default ../configs/default.toml)\n  \
            --n <count>      override neuron_count\n  \
@@ -84,6 +86,7 @@ fn parse_args() -> Args {
         load: None,
         n_override: None,
         reflextest: false,
+        bench: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -98,6 +101,7 @@ fn parse_args() -> Args {
             "--learntest" => a.learntest = true,
             "--snaptest" => a.snaptest = true,
             "--reflextest" => a.reflextest = true,
+            "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
@@ -666,6 +670,56 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Benchmark the realtime envelope across neuron counts: how much biological
+/// time the engine simulates per wall-second, and where it crosses 1x realtime.
+fn bench(gpu: &Gpu, cfg: &Config) {
+    println!("\n=== benchmark: realtime envelope (dt={} ms) ===", cfg.dt_ms);
+    let sizes: [u32; 6] = [20_000, 50_000, 100_000, 200_000, 400_000, 800_000];
+    println!("    neurons     synapses   mean Hz   build s   bio-ms/wall-s   xRT");
+    for &n in &sizes {
+        let t_build = Instant::now();
+        let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
+        let mut rng = Rng::new(cfg.seed ^ 0xEE11);
+        let type_id: Vec<u32> =
+            (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+        let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
+        let build_s = t_build.elapsed().as_secs_f32();
+        let brain = Brain::new(
+            &gpu.device,
+            &gpu.queue,
+            n,
+            &type_id,
+            &conn,
+            brain::BrainScalars::from_config(cfg),
+            cfg.seed,
+        );
+
+        brain.step_network(50);
+        let _ = brain.read_spike_counts(); // flush warm-up
+        brain.reset_counts();
+        let ms = 500u32;
+        let t0 = Instant::now();
+        brain.step_network(ms);
+        let counts = brain.read_spike_counts(); // forces GPU completion
+        let wall = t0.elapsed().as_secs_f32();
+
+        let total: u64 = counts.iter().map(|&c| c as u64).sum();
+        let mean_hz = total as f32 / n as f32 / (ms as f32 / 1000.0);
+        let bio_per_s = ms as f32 / wall;
+        let xrt = bio_per_s / 1000.0;
+        println!(
+            "  {:>9}  {:>11}   {:>6.1}   {:>7.2}   {:>13.0}   {:>4.2}x",
+            n,
+            conn.synapses(),
+            mean_hz,
+            build_s,
+            bio_per_s,
+            xrt
+        );
+    }
+    println!("(xRT >= 1.0 = faster than biological realtime at this dt)");
+}
+
 /// Full-stack sensorimotor reflex: a bright vertical bar on the LEFT vs RIGHT of
 /// a (retina-encoded) visual field must learn to trigger the LEFT vs RIGHT motor
 /// group — taught by reward alone. Exercises retina → brain → motor groups →
@@ -948,6 +1002,10 @@ fn main() {
     }
     if args.reflextest {
         reflextest(&gpu, &cfg);
+        return;
+    }
+    if args.bench {
+        bench(&gpu, &cfg);
         return;
     }
 
