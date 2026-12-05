@@ -53,3 +53,9 @@ motor_group_n  = 64       # neurons per control
 motor_window_ms = 50.0    # sliding decode window
 motor_ref_hz   = 80.0     # group rate mapped to activation 1.0
 motor_threshold = 0.25    # activation (0..1) at/above which a control fires
+
+# Spontaneous action babbling: a slow random drive into the motor groups so an
+# untrained Caine explores on its own. Turn off once a Teacher is training it.
+motor_babble      = true   # enable babble drive (live loop only)
+motor_babble_amp  = 25.0   # peak extra i_ext injected into a motor group
+motor_babble_tau_ms = 400.0 # time constant of the drive's random walk

@@ -55,6 +55,12 @@ pub struct Config {
     pub motor_window_ms: f32,  // sliding decode window
     pub motor_ref_hz: f32,     // group firing rate that maps to activation 1.0
     pub motor_threshold: f32,  // activation (0..1) at/above which a control fires
+
+    // Spontaneous action babbling: a slow random drive into the motor groups so
+    // an untrained Caine explores on its own (disable once a Teacher trains it).
+    pub motor_babble: bool,       // enable the babble drive (live loop only)
+    pub motor_babble_amp: f32,    // peak extra i_ext injected into a motor group
+    pub motor_babble_tau_ms: f32, // time constant of the drive's random walk
 }
 
 impl Default for Config {
@@ -101,6 +107,10 @@ impl Default for Config {
             motor_window_ms: 50.0,
             motor_ref_hz: 80.0,
             motor_threshold: 0.25,
+
+            motor_babble: true,
+            motor_babble_amp: 20.0,
+            motor_babble_tau_ms: 500.0,
         }
     }
 }

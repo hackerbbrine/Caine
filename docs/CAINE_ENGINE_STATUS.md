@@ -82,4 +82,17 @@ cargo run --release -- --ticks 300 --save brain.bin
 cargo run --release -- --load brain.bin     # resume
 ```
 
+### One-click: engine + body together
+
+```
+./run_caine.ps1                 # 50k neurons; builds anything missing, opens the window
+./run_caine.ps1 -Neurons 100000 # bigger brain
+./run_caine.ps1 -Load brain.bin # resume a saved brain
+```
+
+Caine is **self-driving**: the live loop injects slow *action babbling* into the
+motor groups (`motor_babble` in the config), so an untrained Caine spontaneously
+explores — the six controls activate and vary, and the body drifts around the
+world. Turn `motor_babble` off once a Teacher is training it for real.
+
 See `UNITY_INTEGRATION.md` for the bridge protocol and the Unity body build.

@@ -1095,6 +1095,31 @@ fn main() {
         eprintln!("warning: motor region overlaps sensory input (neuron_count too small)");
     }
 
+    // Spontaneous action babbling: each control gets a slow random drive so an
+    // untrained Caine explores on its own. fill_i_ext only clears the sensory
+    // region, so the motor tail is overwritten (not added to) each tick.
+    let mut babble = [0.0f32; N_CONTROLS];
+    let mut babble_rng: u64 = seed ^ 0xBABB1E_5EED_u64;
+    let babble_a = (-per_tick_ms / cfg.motor_babble_tau_ms.max(1.0)).exp();
+    // OU noise coefficient: sqrt(1-a^2) gives the walk unit stationary variance
+    // (using 1-a here would collapse the amplitude to near zero for large tau).
+    let babble_q = (1.0 - babble_a * babble_a).sqrt();
+    // splitmix64 → uniform(-1, 1)
+    let next_unit = move |s: &mut u64| -> f32 {
+        *s = s.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^= z >> 31;
+        ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    if cfg.motor_babble {
+        println!(
+            "babble      : on  (amp {:.1}, tau {:.0} ms)",
+            cfg.motor_babble_amp, cfg.motor_babble_tau_ms
+        );
+    }
+
     let mut bridge = if args.headless {
         println!("mode        : headless (no bridge)");
         None
@@ -1150,6 +1175,20 @@ fn main() {
                 .and_then(|b| b.read_senses())
                 .unwrap_or_else(|| synth.generate(sim_time_ms));
             senses.fill_i_ext(&raw, &mut i_ext);
+
+            // Action babbling: overwrite each motor group's drive this tick.
+            if cfg.motor_babble {
+                for c in 0..N_CONTROLS {
+                    babble[c] = babble[c] * babble_a
+                        + babble_q * next_unit(&mut babble_rng);
+                    let drive = cfg.motor_babble_amp * babble[c].max(0.0);
+                    let g = motor_layout.groups[c];
+                    for idx in g.start..g.end().min(i_ext.len()) {
+                        i_ext[idx] = drive;
+                    }
+                }
+            }
+
             brain.set_i_ext(&i_ext);
 
             // Real GPU brain: advance, then read membrane potential + spikes.
@@ -1182,14 +1221,20 @@ fn main() {
                 .map(|(name, _)| *name)
                 .collect();
             let motor_str = if held.is_empty() { "—".to_string() } else { held.join("+") };
+            let act_str = m_act
+                .iter()
+                .map(|a| format!("{a:.2}"))
+                .collect::<Vec<_>>()
+                .join(",");
             println!(
-                "tick {:>7}  sim_t {:>8.1} ms  active {:>6} / {}  ({:.0} Hz)  motor: {}",
+                "tick {:>7}  sim_t {:>8.1} ms  active {:>6} / {}  ({:.0} Hz)  motor: {} [{}]",
                 tick,
                 sim_time_ms,
                 active,
                 n,
                 tick as f32 / start.elapsed().as_secs_f32(),
-                motor_str
+                motor_str,
+                act_str
             );
             last_report = Instant::now();
         }
