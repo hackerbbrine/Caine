@@ -184,3 +184,67 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
         BrainState { v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig };
     Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_is_exact() {
+        let n = 4u32;
+        let sc = BrainScalars::quiet(1.0);
+        let type_id = vec![0u32, 1, 0, 1];
+        let positions = vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0], [9.0, 10.0, 11.0]];
+        let conn = Connectivity {
+            offsets: vec![0, 1, 2, 3, 3],
+            pre_index: vec![0, 1, 2],
+            weight: vec![0.5, -1.5, 2.25],
+        };
+        let state = BrainState {
+            v: vec![-65.0, -64.0, -63.0, -62.0],
+            u: vec![-13.0, -12.5, -12.0, -11.5],
+            i_syn: vec![0.1, 0.2, 0.3, 0.4],
+            i_bg: vec![1.0, 1.1, 1.2, 1.3],
+            rng_state: vec![7, 8, 9, 10],
+            spike: vec![0, 1, 0, 1],
+            weight: vec![0.5, -1.5, 2.25],
+            pre_trace: vec![0.01, 0.02, 0.03, 0.04],
+            post_trace: vec![0.05, 0.06, 0.07, 0.08],
+            elig: vec![0.9, -0.8, 0.7],
+        };
+
+        let path = std::env::temp_dir().join("caine_snap_unittest.bin");
+        let path = path.to_string_lossy().to_string();
+        save(&path, n, 0xABCD, &sc, &type_id, &positions, &conn, &state).unwrap();
+        let s = load(&path).unwrap();
+
+        assert_eq!(s.n, n);
+        assert_eq!(s.seed, 0xABCD);
+        assert_eq!(s.type_id, type_id);
+        assert_eq!(s.positions, positions);
+        assert_eq!(s.offsets, conn.offsets);
+        assert_eq!(s.pre_index, conn.pre_index);
+        assert_eq!(s.state.v, state.v);
+        assert_eq!(s.state.u, state.u);
+        assert_eq!(s.state.i_syn, state.i_syn);
+        assert_eq!(s.state.i_bg, state.i_bg);
+        assert_eq!(s.state.rng_state, state.rng_state);
+        assert_eq!(s.state.spike, state.spike);
+        assert_eq!(s.state.weight, state.weight);
+        assert_eq!(s.state.pre_trace, state.pre_trace);
+        assert_eq!(s.state.post_trace, state.post_trace);
+        assert_eq!(s.state.elig, state.elig);
+        assert_eq!(s.scalars.dt, sc.dt);
+        assert_eq!(s.scalars.plastic, sc.plastic);
+        assert_eq!(s.scalars.w_max, sc.w_max);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let path = std::env::temp_dir().join("caine_snap_badmagic.bin");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        assert!(load(path.to_string_lossy().as_ref()).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+}
