@@ -8,9 +8,80 @@
 //! policy, later offloaded to the 3080) plugs into the same `Teacher` trait: it
 //! observes the student's senses + actions and emits reward the same way.
 
+use crate::critic::Mlp;
+
 pub trait Teacher {
     /// Reward for a trial, given the cue shown and each output group's spike count.
     fn reward(&self, cue: usize, out_spikes: &[u32]) -> f32;
+}
+
+/// The deep-RL Teacher: an actor-critic tutor. The student brain is the *actor*
+/// (it explores actions through its spiking); this is the *critic* — a value
+/// network that learns to predict the reward of each action in each state. It
+/// turns the world's raw reward into a reward-prediction error (RPE) δ, the
+/// dopamine signal the engine multiplies into the student's eligibility traces.
+///
+/// `teach` trains the critic on one transition and returns the clipped RPE to
+/// hand to `Brain::set_reward`. Pass `next = None` for a terminal (single-step)
+/// trial, or `Some(next_state)` to bootstrap over a multi-step episode.
+pub struct ActorCritic {
+    pub critic: Mlp,
+    pub gamma: f32,
+    pub rpe_clip: f32,
+}
+
+impl ActorCritic {
+    pub fn new(
+        state_dim: usize,
+        hidden: usize,
+        n_actions: usize,
+        lr: f32,
+        gamma: f32,
+        rpe_clip: f32,
+        seed: u64,
+    ) -> Self {
+        ActorCritic {
+            critic: Mlp::new(state_dim, hidden, n_actions, lr, seed),
+            gamma,
+            rpe_clip,
+        }
+    }
+
+    /// Current value estimate of each action in `state`.
+    pub fn q(&self, state: &[f32]) -> Vec<f32> {
+        self.critic.predict(state)
+    }
+
+    /// Advantage of `action` in `state`: Q(s,a) − mean_a Q(s,a). Unlike the raw
+    /// RPE, this does NOT anneal to zero once the critic converges — it stays
+    /// positive for better-than-average actions and negative for worse ones, so
+    /// it keeps teaching the student a clean policy. Clipped to ±`rpe_clip`.
+    pub fn advantage(&self, state: &[f32], action: usize) -> f32 {
+        let q = self.critic.predict(state);
+        let mean = q.iter().sum::<f32>() / q.len() as f32;
+        (q[action] - mean).clamp(-self.rpe_clip, self.rpe_clip)
+    }
+
+    /// Train the critic on one (state, action, reward, next) transition and
+    /// return the dopamine signal (RPE, clipped to ±`rpe_clip`).
+    pub fn teach(
+        &mut self,
+        state: &[f32],
+        action: usize,
+        env_reward: f32,
+        next: Option<&[f32]>,
+    ) -> f32 {
+        let target = match next {
+            None => env_reward,
+            Some(s2) => {
+                let q2 = self.critic.predict(s2);
+                let max2 = q2.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                env_reward + self.gamma * max2
+            }
+        };
+        let rpe = self.critic.td_update(state, action, target);
+        rpe.clamp(-self.rpe_clip, self.rpe_clip)
+    }
 }
 
 /// Associative lesson: cue `k` should make output group `k` fire the most.
@@ -66,5 +137,27 @@ mod tests {
         assert_eq!(l.winner(&[0, 1]), None); // below min_spikes
         assert_eq!(l.winner(&[5, 2]), Some(0));
         assert_eq!(l.winner(&[2, 5]), Some(1));
+    }
+
+    // The actor-critic teacher's RPE should start large and anneal toward 0 as
+    // the critic learns the world's reward, and it must honour the clip.
+    #[test]
+    fn rpe_anneals_as_critic_learns() {
+        let mut ac = ActorCritic::new(2, 12, 2, 0.05, 0.9, 1.0, 42);
+        let left = [1.0f32, 0.0];
+        // World: in state `left`, action 0 pays +1, action 1 pays -1.
+        let first = ac.teach(&left, 0, 1.0, None).abs();
+        for _ in 0..600 {
+            ac.teach(&left, 0, 1.0, None);
+            ac.teach(&left, 1, -1.0, None);
+        }
+        let last = ac.teach(&left, 0, 1.0, None).abs();
+        assert!(last < first * 0.25, "RPE should anneal: first {first}, last {last}");
+        // Critic now prefers the rewarded action.
+        let q = ac.q(&left);
+        assert!(q[0] > q[1], "critic should value action 0 higher: {q:?}");
+        // Clip is honoured.
+        let big = ActorCritic::new(2, 4, 2, 0.01, 0.9, 0.5, 1).teach(&left, 0, 100.0, None);
+        assert!(big.abs() <= 0.5 + 1e-6, "clip violated: {big}");
     }
 }

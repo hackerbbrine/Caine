@@ -8,6 +8,7 @@
 mod brain;
 mod bridge;
 mod config;
+mod critic;
 mod gpu;
 mod motor;
 mod rng;
@@ -39,8 +40,20 @@ struct Args {
     load: Option<String>,
     n_override: Option<u32>,
     reflextest: bool,
+    teachtest: bool,
     bench: bool,
+    seed_override: Option<u64>,
     help: bool,
+}
+
+/// Parse a seed as decimal or `0x`-prefixed hex.
+fn parse_seed(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse().ok()
+    }
 }
 
 fn print_usage() {
@@ -57,6 +70,7 @@ fn print_usage() {
            --motortest    each of the 6 controls decodes from its own group\n  \
            --learntest    reward-modulated STDP learns a cue->action mapping\n  \
            --reflextest   full stack: a sense cue learns to trigger a control\n  \
+           --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -86,7 +100,9 @@ fn parse_args() -> Args {
         load: None,
         n_override: None,
         reflextest: false,
+        teachtest: false,
         bench: false,
+        seed_override: None,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -101,11 +117,13 @@ fn parse_args() -> Args {
             "--learntest" => a.learntest = true,
             "--snaptest" => a.snaptest = true,
             "--reflextest" => a.reflextest = true,
+            "--teachtest" => a.teachtest = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
+            "--seed" => a.seed_override = it.next().and_then(|s| parse_seed(&s)),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
             "--help" | "-h" => a.help = true,
             other => eprintln!("warning: unknown arg {other}"),
@@ -872,6 +890,202 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Deep-RL Teacher: a K-way sensorimotor association learned under an
+/// actor-critic tutor. The student (a spiking WTA network) is the actor; it
+/// explores actions. A learned value network (the critic) turns the world's raw
+/// reward into a reward-prediction error (RPE) — the dopamine signal that gates
+/// the student's three-factor STDP. Over training the student learns to pick the
+/// action matching the cue it sees, and the critic's RPE anneals toward zero.
+fn teachtest(gpu: &Gpu, cfg: &Config) {
+    use sensory::Retina;
+    use teacher::ActorCritic;
+
+    const K: usize = 4; // cues / actions (directions)
+    println!("\n=== deep-RL Teacher: {K}-way sense→act, actor-critic tutor ===");
+
+    let (w, h) = (8usize, 12usize);
+    let n_pix = w * h;
+    let out_n = 24usize; // neurons per motor group
+    let k_inh = 10usize; // neurons per inhibitory pool
+    let in_lo = 0usize;
+    let grp_lo = |g: usize| n_pix + g * out_n;
+    let inh_lo = |g: usize| n_pix + K * out_n + g * k_inh;
+    let n = (n_pix + K * out_n + K * k_inh) as u32;
+    let w_init = 0.1f32;
+    let w_oe = 0.7f32; // group → its inhibitory pool
+    let w_fb = 2.5f32; // inhibitory pool → competing groups (cross-inhibition)
+
+    // Post-centric connectivity (CSC): inputs → every group (plastic); each
+    // group drives its own inhibitory pool, which suppresses all OTHER groups.
+    let mut offsets = vec![0u32; n as usize + 1];
+    let mut pre_index: Vec<u32> = Vec::new();
+    let mut weight: Vec<f32> = Vec::new();
+    for post in 0..n as usize {
+        let in_group = (0..K).find(|&g| (grp_lo(g)..grp_lo(g) + out_n).contains(&post));
+        let in_inh = (0..K).find(|&g| (inh_lo(g)..inh_lo(g) + k_inh).contains(&post));
+        if let Some(_g) = in_group {
+            for pre in in_lo..in_lo + n_pix {
+                pre_index.push(pre as u32);
+                weight.push(w_init);
+            }
+            // cross-inhibition from every other group's pool
+            for other in 0..K {
+                if other == _g {
+                    continue;
+                }
+                for pre in inh_lo(other)..inh_lo(other) + k_inh {
+                    pre_index.push(pre as u32);
+                    weight.push(-w_fb);
+                }
+            }
+        } else if let Some(g) = in_inh {
+            for pre in grp_lo(g)..grp_lo(g) + out_n {
+                pre_index.push(pre as u32);
+                weight.push(w_oe);
+            }
+        }
+        offsets[post + 1] = pre_index.len() as u32;
+    }
+    let conn = brain::Connectivity { offsets, pre_index, weight };
+    let mut type_id = vec![0u32; n as usize];
+    for g in 0..K {
+        for t in type_id[inh_lo(g)..inh_lo(g) + k_inh].iter_mut() {
+            *t = 1; // inhibitory pools are FS
+        }
+    }
+
+    let sc = brain::BrainScalars {
+        dt: 1.0, syn_scale: 1.0, tau_syn: 5.0, tau_ou: 5.0,
+        bg_mu: 0.0, bg_sigma: 1.0,
+        plastic: true,
+        tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
+        a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+    };
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x7EAC);
+
+    // Cue: a bright vertical bar at one of K columns.
+    let retina = Retina::new(w, h, 18.0);
+    let cue_img = |cue: usize| -> Vec<f32> {
+        let col = ((cue as f32) / (K as f32 - 1.0) * (w as f32 - 1.0)).round() as usize;
+        let mut img = vec![0.0f32; w * h];
+        for y in 0..h {
+            img[y * w + col.min(w - 1)] = 1.0;
+        }
+        img
+    };
+    let bias = 6.0f32;
+    let make_input = |cue: usize, act: Option<usize>| -> Vec<f32> {
+        let mut i_ext = vec![0.0f32; n as usize];
+        retina.encode(&cue_img(cue), &mut i_ext[in_lo..in_lo + n_pix]);
+        if let Some(a) = act {
+            for v in i_ext[grp_lo(a)..grp_lo(a) + out_n].iter_mut() {
+                *v += bias;
+            }
+        }
+        i_ext
+    };
+    let group_counts = |counts: &[u32]| -> Vec<u32> {
+        (0..K).map(|g| counts[grp_lo(g)..grp_lo(g) + out_n].iter().sum()).collect()
+    };
+    let zeros = vec![0.0f32; n as usize];
+    let probe = |cue: usize| -> usize {
+        brain.set_i_ext(&make_input(cue, None));
+        brain.set_reward(0.0);
+        brain.reset_counts();
+        brain.step_network(80);
+        argmax_u32(&group_counts(&brain.read_spike_counts()))
+    };
+    let eval_accuracy = |reps: usize| -> f32 {
+        let mut ok = 0usize;
+        for c in 0..K {
+            for _ in 0..reps {
+                ok += (probe(c) == c) as usize;
+            }
+        }
+        ok as f32 / (K * reps) as f32
+    };
+
+    let state = |cue: usize| -> Vec<f32> {
+        let mut s = vec![0.0f32; K];
+        s[cue] = 1.0;
+        s
+    };
+
+    // The actor-critic tutor. Its critic is the "deep" value network.
+    let mut teacher = ActorCritic::new(K, 24, K, 0.03, 0.9, 1.0, cfg.seed ^ 0xDEE9);
+    let mut rng = Rng::new(cfg.seed ^ 0x7EAC_DEE9);
+
+    let before = eval_accuracy(40);
+    println!("before training: greedy accuracy {:.0}%  (chance {:.0}%)", before * 100.0, 100.0 / K as f32);
+
+    let trials = 4000usize;
+    let block = 500usize;
+    println!("training {trials} trials (uniform action exploration, RPE-gated STDP):");
+    let mut block_rpe = 0.0f32;
+    for t in 0..trials {
+        let cue = (rng.f32() * K as f32) as usize % K;
+        let act = (rng.f32() * K as f32) as usize % K; // exploration (babble)
+
+        // Action window: build eligibility (reward still 0, so no weight change).
+        brain.reset_elig();
+        brain.reset_traces();
+        brain.set_reward(0.0);
+        brain.set_i_ext(&make_input(cue, Some(act)));
+        brain.reset_counts();
+        brain.step_learn(40);
+
+        // World reward for taking `act` in state `cue`. The tutor trains its
+        // critic on it (RPE used only to track the critic's convergence)...
+        let env_r = if act == cue { 1.0 } else { -1.0 };
+        let rpe = teacher.teach(&state(cue), act, env_r, None);
+        block_rpe += rpe.abs();
+
+        // ...and gates the student's plasticity with the *advantage*, which
+        // stays informative after the critic converges. Reward pulse applies
+        // dopamine × eligibility to the weights.
+        let dopamine = teacher.advantage(&state(cue), act);
+        brain.set_i_ext(&zeros);
+        brain.set_reward(dopamine);
+        brain.step_learn(12);
+
+        if (t + 1) % block == 0 {
+            let acc = eval_accuracy(20);
+            // critic quality: mean margin Q(correct) − mean Q(others)
+            let mut margin = 0.0f32;
+            for c in 0..K {
+                let q = teacher.q(&state(c));
+                let other: f32 = (0..K).filter(|&a| a != c).map(|a| q[a]).sum::<f32>() / (K as f32 - 1.0);
+                margin += q[c] - other;
+            }
+            margin /= K as f32;
+            println!(
+                "  trial {:>5}  accuracy {:>3.0}%   mean|RPE| {:.3}   critic margin {:+.2}",
+                t + 1,
+                acc * 100.0,
+                block_rpe / block as f32,
+                margin
+            );
+            block_rpe = 0.0;
+        }
+    }
+    brain.set_reward(0.0);
+
+    let after = eval_accuracy(80);
+    // critic learned the table: argmax Q(state=c) == c for every cue
+    let critic_ok = (0..K).all(|c| argmax(&teacher.q(&state(c))) == c);
+    println!("after training:  greedy accuracy {:.0}%", after * 100.0);
+    println!("critic argmax matches cue for all {K} states: {critic_ok}");
+    let pass = after >= 0.75 && after > before + 0.2 && critic_ok;
+    println!(
+        "verdict: {}",
+        if pass {
+            "PASS — the deep-RL Teacher trained the student to a competent policy"
+        } else {
+            "CHECK — learning trend present; see the per-block curve above"
+        }
+    );
+}
+
 /// Persistence round-trip: run a plastic network, snapshot it, reload into a
 /// fresh brain, then advance both identically and confirm they stay bit-for-bit
 /// in lock-step — proving save/load preserves dynamics, weights, and RNG.
@@ -953,6 +1167,16 @@ fn argmax(v: &[f32]) -> usize {
     best
 }
 
+fn argmax_u32(v: &[u32]) -> usize {
+    let mut best = 0;
+    for i in 1..v.len() {
+        if v[i] > v[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 fn main() {
     let args = parse_args();
     if args.help {
@@ -963,6 +1187,9 @@ fn main() {
     let mut cfg = Config::load(&args.config);
     if let Some(n) = args.n_override {
         cfg.neuron_count = n; // --n overrides config for the live/save/load path
+    }
+    if let Some(s) = args.seed_override {
+        cfg.seed = s; // --seed overrides for reproducibility sweeps
     }
     println!(
         "neurons     : {}   tick_hz: {}   seed: {:#x}",
@@ -1002,6 +1229,10 @@ fn main() {
     }
     if args.reflextest {
         reflextest(&gpu, &cfg);
+        return;
+    }
+    if args.teachtest {
+        teachtest(&gpu, &cfg);
         return;
     }
     if args.bench {

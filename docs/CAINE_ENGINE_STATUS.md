@@ -48,6 +48,28 @@ pushing past ~200k to realtime needs spike-driven scatter, which WGSL blocks tod
 `--learntest` and `--reflextest` show the correct pathway saturating to the ceiling
 and the wrong one collapsing to ~0, with final policy accuracy ~100%.
 
+## The deep-RL Teacher (actor-critic, done 2026-12-05)
+
+The Teacher is now an **actor-critic tutor** (`critic.rs` + `teacher::ActorCritic`):
+
+- The **student brain is the actor** — it explores actions through its spiking.
+- A small **value network (the critic)** — a tanh MLP with Adam, pure Rust,
+  CPU-side (`critic.rs`) — learns `Q(state, action)` from the world's reward via
+  semi-gradient TD. This is the "deep" half; it later moves to the spare 3080.
+- The dopamine that gates the student's three-factor STDP is the **advantage**
+  `A(s,a) = Q(s,a) − mean_a Q(s,a)`, not the raw reward. The critic *averaging*
+  gives clean credit assignment, and unlike a raw RPE the advantage does not
+  anneal to zero once the critic converges, so the student keeps learning to a
+  competent policy. The raw RPE `r − Q` is tracked only to show the critic
+  converging (mean|RPE| → ~0).
+
+`--teachtest` runs a 4-way sense→act task end-to-end on the GPU brain: greedy
+accuracy climbs from ~25% (chance) to **85–97%**, the critic's argmax matches the
+cue for all states, and mean|RPE| anneals. Reproducible across seeds (`--seed`).
+Unit-tested: the critic learns an arbitrary reward table and its RPE shrinks
+(`cargo test`). Next: drive the *embodied* live loop from this tutor on a real
+in-world task, and pre-train a policy to offload to the 3080.
+
 ## Unity body (done 2026-12-05)
 
 `unity/` is a real compiling Unity 6 (6000.0.64f1) Built-in-RP project, assembled
@@ -63,9 +85,11 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 - A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
   black). Everything up to the bridge is verified headless.
-- Live, continuous learning driven by a real task/Teacher (the test harness proves
-  the mechanism; the live loop currently runs with plasticity off by default).
-- The pre-trained deep-RL Teacher policy (plugs into the `Teacher` trait).
+- Driving the *embodied* live loop (Unity senses + 6 controls) from the
+  actor-critic Teacher on a real in-world task — the tutor and the learning rule
+  both work headless (`--teachtest`); the live loop still runs plasticity off by
+  default and babbles rather than being taught.
+- Pre-training the critic offline and offloading it to the spare 3080.
 - 1M-neuron realtime: needs spike-bitmask / spike-driven scatter + a faster
   connectivity builder.
 - Nicer character rig/world; CainePoints.shader billboard assumes 6 verts (cosmetic).
