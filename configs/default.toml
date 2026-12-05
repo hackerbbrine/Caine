@@ -1,0 +1,23 @@
+# Caine Engine — default configuration
+# Phase 0 uses neuron_count, tick_hz, seed, volume_radius.
+# The rest drive the Phase 1 GPU brain core.
+
+neuron_count  = 100000
+tick_hz       = 60.0
+seed          = 0xCA1E
+volume_radius = 50.0
+
+# ── Phase 1 dynamics ──────────────────────────────
+dt_ms          = 1.0
+steps_per_tick = 1
+ei_ratio       = 0.8
+k_out          = 128
+lambda         = 12.0
+p0             = 0.9
+long_range     = 0.0005
+tau_syn_ms     = 5.0
+tau_ou_ms      = 5.0
+bg_mu          = 3.0
+bg_sigma       = 4.0
+syn_scale      = 1.0
+stdp_enabled   = false

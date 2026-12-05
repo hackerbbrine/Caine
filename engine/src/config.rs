@@ -1,0 +1,74 @@
+//! Engine configuration (TOML). Fully-defaulted so a missing file still runs.
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    // ── general / Phase 0 ──────────────────────────────────────────────
+    pub neuron_count: u32,
+    pub tick_hz: f32, // bridge publish / sim advance rate (wall clock)
+    pub seed: u64,
+    pub volume_radius: f32, // neurons scattered in a sphere of this radius
+
+    // ── Phase 1 dynamics ───────────────────────────────────────────────
+    pub dt_ms: f32,         // integration sub-step (Izhikevich stable at ~1.0)
+    pub steps_per_tick: u32, // dt steps advanced per published tick
+    pub ei_ratio: f32,      // fraction excitatory (0.8 = 80/20)
+    pub k_out: u32,         // out-degree cap per neuron
+    pub lambda: f32,        // distance decay for P(connect)
+    pub p0: f32,            // base local connection probability
+    pub long_range: f32,    // uniform long-range connection probability
+    pub tau_syn_ms: f32,    // synaptic current decay
+    pub tau_ou_ms: f32,     // OU background correlation time
+    pub bg_mu: f32,         // mean background current (below rheobase)
+    pub bg_sigma: f32,      // OU noise std-dev
+    pub syn_scale: f32,     // synaptic weight scale
+    pub stdp_enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            neuron_count: 100_000,
+            tick_hz: 60.0,
+            seed: 0xCA1E,
+            volume_radius: 50.0,
+
+            dt_ms: 1.0,
+            steps_per_tick: 1,
+            ei_ratio: 0.8,
+            k_out: 128,
+            lambda: 12.0,
+            p0: 0.9,
+            long_range: 0.0005,
+            tau_syn_ms: 5.0,
+            tau_ou_ms: 5.0,
+            bg_mu: 3.0,
+            bg_sigma: 4.0,
+            syn_scale: 1.0,
+            stdp_enabled: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &str) -> Config {
+        match std::fs::read_to_string(path) {
+            Ok(s) => match toml::from_str::<Config>(&s) {
+                Ok(c) => {
+                    println!("config      : loaded {path}");
+                    c
+                }
+                Err(e) => {
+                    eprintln!("config      : parse error in {path}: {e}; using defaults");
+                    Config::default()
+                }
+            },
+            Err(_) => {
+                println!("config      : {path} not found; using defaults");
+                Config::default()
+            }
+        }
+    }
+}

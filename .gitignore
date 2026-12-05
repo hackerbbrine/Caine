@@ -27,6 +27,21 @@ ui/node_modules/
 ui/dist/
 dist/
 
+# Rust / Caine Engine
+engine/target/
+
+# Unity (generated)
+unity/Library/
+unity/Temp/
+unity/Obj/
+unity/obj/
+unity/Build/
+unity/Builds/
+unity/Logs/
+unity/UserSettings/
+unity/*.csproj
+unity/*.sln
+
 # Output runtime artifacts
 output/logs/
 output/saves/
