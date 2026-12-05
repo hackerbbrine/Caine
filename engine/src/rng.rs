@@ -46,9 +46,45 @@ impl Rng {
 
     /// Standard-normal via Box–Muller (one value per call; second is discarded).
     #[inline]
+    #[allow(dead_code)]
     pub fn gauss(&mut self) -> f32 {
         let u1 = self.f32().max(1e-7);
         let u2 = self.f32();
         (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_from_seed() {
+        let mut a = Rng::new(42);
+        let mut b = Rng::new(42);
+        for _ in 0..1000 {
+            assert_eq!(a.next_u64(), b.next_u64());
+        }
+        let mut c = Rng::new(43);
+        assert_ne!(Rng::new(42).next_u64(), c.next_u64());
+    }
+
+    #[test]
+    fn f32_in_unit_range() {
+        let mut r = Rng::new(7);
+        for _ in 0..10_000 {
+            let x = r.f32();
+            assert!((0.0..1.0).contains(&x), "{x} out of [0,1)");
+        }
+    }
+
+    #[test]
+    fn range_and_gauss_bounds() {
+        let mut r = Rng::new(9);
+        for _ in 0..10_000 {
+            let x = r.range(-2.0, 5.0);
+            assert!((-2.0..5.0).contains(&x));
+            assert!(r.gauss().is_finite());
+        }
     }
 }

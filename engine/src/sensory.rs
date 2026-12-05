@@ -300,6 +300,68 @@ impl SyntheticSenses {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argmax(v: &[f32]) -> usize {
+        let mut b = 0;
+        for i in 1..v.len() {
+            if v[i] > v[b] {
+                b = i;
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn population_coder_peaks_at_value() {
+        let pc = PopulationCoder::new(32, 0.08, 1.0);
+        let mut out = vec![0.0; 32];
+        pc.encode(0.5, &mut out);
+        assert!((argmax(&out) as i32 - 16).abs() <= 1);
+        pc.encode(0.0, &mut out);
+        assert_eq!(argmax(&out), 0);
+        pc.encode(1.0, &mut out);
+        assert_eq!(argmax(&out), 31);
+    }
+
+    #[test]
+    fn cochlea_peaks_near_tone() {
+        let fs = 16000.0;
+        let n = 32;
+        let mut c = Cochlea::new(n, 100.0, 8000.0, fs, 1.0);
+        let tone: Vec<f32> =
+            (0..1600).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / fs).sin()).collect();
+        let mut out = vec![0.0; n];
+        c.encode(&tone, &mut out);
+        assert!((c.center_freqs[argmax(&out)] - 1000.0).abs() < 300.0);
+    }
+
+    #[test]
+    fn retina_fires_at_bright_spot() {
+        let (w, h) = (16, 16);
+        let mut img = vec![0.0; w * h];
+        img[5 * w + 7] = 1.0;
+        let r = Retina::new(w, h, 1.0);
+        let mut out = vec![0.0; w * h];
+        r.encode(&img, &mut out);
+        assert_eq!(argmax(&out), 5 * w + 7);
+    }
+
+    #[test]
+    fn layout_partitions_without_overlap() {
+        let l = SensoryLayout::new(128, 32, 32, 32);
+        assert_eq!(l.sense_vec.start, 0);
+        assert_eq!(l.sense_vec.end(), l.audio.start);
+        assert_eq!(l.audio.end(), l.eye_l.start);
+        assert_eq!(l.eye_l.end(), l.eye_r.start);
+        assert_eq!(l.eye_l.len, 32 * 32);
+        assert_eq!(l.total, 128 + 32 + 2 * 32 * 32);
+        assert_eq!(l.eye_r.end(), l.total);
+    }
+}
+
 fn moving_spot(w: usize, h: usize, t: f32, lag: f32) -> Vec<f32> {
     let mut img = vec![0.0f32; w * h];
     let ang = (0.4 * (t - lag) * std::f32::consts::TAU) % std::f32::consts::TAU;

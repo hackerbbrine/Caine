@@ -52,3 +52,19 @@ impl Teacher for AssocLesson {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewards_correct_punishes_wrong_neutral_when_silent() {
+        let l = AssocLesson::default();
+        assert_eq!(l.reward(0, &[20, 3]), 1.0); // group 0 wins, cue 0 → correct
+        assert_eq!(l.reward(1, &[20, 3]), -1.0); // group 0 wins, cue 1 → wrong
+        assert_eq!(l.reward(0, &[0, 0]), 0.0); // nothing fired → no decision
+        assert_eq!(l.winner(&[0, 1]), None); // below min_spikes
+        assert_eq!(l.winner(&[5, 2]), Some(0));
+        assert_eq!(l.winner(&[2, 5]), Some(1));
+    }
+}

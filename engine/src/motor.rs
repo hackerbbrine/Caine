@@ -125,3 +125,71 @@ impl MotorDecoder {
         p
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_layout_is_contiguous_and_at_the_end() {
+        let n = 1000usize;
+        let g = 16usize;
+        let l = MotorLayout::new_tail(n, g);
+        assert_eq!(l.total, N_CONTROLS * g);
+        assert_eq!(l.groups[0].start, n - N_CONTROLS * g);
+        assert_eq!(l.groups[N_CONTROLS - 1].end(), n);
+        for w in l.groups.windows(2) {
+            assert_eq!(w[0].end(), w[1].start); // no gaps/overlap
+            assert_eq!(w[0].len, g);
+        }
+    }
+
+    #[test]
+    fn decodes_only_the_driven_control() {
+        let n = N_CONTROLS * 8;
+        let g = 8usize;
+        let layout = MotorLayout::new_tail(n, g);
+        let window = 10usize;
+        let mut dec = MotorDecoder::new(layout, window, 1.0, 100.0, 0.2);
+        // group 2 fires every neuron every tick; others silent
+        let mut spikes = vec![0u32; n];
+        for v in spikes[layout.groups[2].start..layout.groups[2].end()].iter_mut() {
+            *v = 1;
+        }
+        for _ in 0..window {
+            dec.push(&spikes);
+        }
+        let a = dec.activations();
+        let p = dec.pressed();
+        assert!(a[2] >= 0.99, "driven control activation {}", a[2]);
+        assert!(p[2]);
+        for i in 0..N_CONTROLS {
+            if i != 2 {
+                assert_eq!(a[i], 0.0);
+                assert!(!p[i]);
+            }
+        }
+        // rate: every neuron spikes every 1 ms tick → 1000 Hz
+        assert!((dec.rates_hz()[2] - 1000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn sliding_window_evicts_old_spikes() {
+        let n = N_CONTROLS * 4;
+        let layout = MotorLayout::new_tail(n, 4);
+        let mut dec = MotorDecoder::new(layout, 5, 1.0, 1000.0, 0.5);
+        let mut spikes = vec![0u32; n];
+        for v in spikes[layout.groups[0].start..layout.groups[0].end()].iter_mut() {
+            *v = 1;
+        }
+        for _ in 0..5 {
+            dec.push(&spikes);
+        }
+        assert!(dec.activations()[0] > 0.0);
+        let silent = vec![0u32; n];
+        for _ in 0..5 {
+            dec.push(&silent); // flush the window
+        }
+        assert_eq!(dec.activations()[0], 0.0);
+    }
+}
