@@ -12,6 +12,7 @@ mod gpu;
 mod motor;
 mod rng;
 mod sensory;
+mod teacher;
 
 use brain::Brain;
 use bridge::{ActivityRecord, Bridge, SensorySizes, CMD_PAUSE, CMD_RESET, CMD_RESUME};
@@ -31,6 +32,7 @@ struct Args {
     sensetest: bool,
     regiontest: bool,
     motortest: bool,
+    learntest: bool,
     n_override: Option<u32>,
 }
 
@@ -44,6 +46,7 @@ fn parse_args() -> Args {
         sensetest: false,
         regiontest: false,
         motortest: false,
+        learntest: false,
         n_override: None,
     };
     let mut it = std::env::args().skip(1);
@@ -55,6 +58,7 @@ fn parse_args() -> Args {
             "--sensetest" => a.sensetest = true,
             "--regiontest" => a.regiontest = true,
             "--motortest" => a.motortest = true,
+            "--learntest" => a.learntest = true,
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
@@ -399,6 +403,227 @@ fn motortest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Phase 4: reward-modulated learning. A small input→output network with plastic
+/// excitatory synapses is taught, by reward alone, that cue A should drive output
+/// group X and cue B should drive group Y. No weights are hand-set toward the
+/// answer — the Teacher only says "right" or "wrong" each trial.
+fn learntest(gpu: &Gpu, cfg: &Config) {
+    use teacher::{AssocLesson, Teacher};
+    println!("\n=== reward-modulated learning: cue -> correct action ===");
+
+    let n_in = 64usize;
+    let n_out = 64usize;
+    let k_inh = 12usize; // per-side cross-inhibition pool
+    let n = (n_in + n_out + 2 * k_inh) as u32;
+    let group = 32usize; // cue A = in[0..32], cue B = in[32..64]; X = out[0..32], Y = out[32..64]
+    let in_lo = 0usize;
+    let out_lo = n_in; // outputs [64..128): X = [64..96), Y = [96..128)
+    let ox_lo = out_lo;
+    let oy_lo = out_lo + group;
+    let ihx_lo = n_in + n_out; // inhX: driven by X, suppresses Y
+    let ihy_lo = ihx_lo + k_inh; // inhY: driven by Y, suppresses X
+    let w_init = 0.1f32; // weak start: bias (not raw input drive) picks the winner
+    let w_oe = 0.7f32; // output → its inhibitory pool (fixed, excitatory)
+    let w_fb = 2.5f32; // inhibitory → opposing output (fixed, negative)
+
+    // CSC-by-post with cross-inhibition (winner-take-all): the losing action
+    // falls silent, so only the chosen pathway gathers eligibility — clean
+    // credit assignment. Outputs list plastic input synapses FIRST.
+    let mut offsets = vec![0u32; n as usize + 1];
+    let mut pre_index = Vec::new();
+    let mut weight = Vec::new();
+    let mut edge = |p: usize, w: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
+        pi.push(p as u32);
+        ww.push(w);
+    };
+    for post in 0..n as usize {
+        if (ox_lo..ox_lo + group).contains(&post) {
+            for pre in in_lo..in_lo + n_in {
+                edge(pre, w_init, &mut pre_index, &mut weight);
+            }
+            for pre in ihy_lo..ihy_lo + k_inh {
+                edge(pre, -w_fb, &mut pre_index, &mut weight);
+            }
+        } else if (oy_lo..oy_lo + group).contains(&post) {
+            for pre in in_lo..in_lo + n_in {
+                edge(pre, w_init, &mut pre_index, &mut weight);
+            }
+            for pre in ihx_lo..ihx_lo + k_inh {
+                edge(pre, -w_fb, &mut pre_index, &mut weight);
+            }
+        } else if (ihx_lo..ihx_lo + k_inh).contains(&post) {
+            for pre in ox_lo..ox_lo + group {
+                edge(pre, w_oe, &mut pre_index, &mut weight);
+            }
+        } else if (ihy_lo..ihy_lo + k_inh).contains(&post) {
+            for pre in oy_lo..oy_lo + group {
+                edge(pre, w_oe, &mut pre_index, &mut weight);
+            }
+        }
+        offsets[post + 1] = pre_index.len() as u32;
+    }
+    let out_syn_base: Vec<usize> = (0..n_out).map(|o| offsets[out_lo + o] as usize).collect();
+    let conn = brain::Connectivity { offsets, pre_index, weight };
+    let mut type_id = vec![0u32; n as usize]; // inputs + outputs excitatory
+    for t in type_id[ihx_lo..ihx_lo + 2 * k_inh].iter_mut() {
+        *t = 1; // inhibitory pools
+    }
+
+    let sc = brain::BrainScalars {
+        dt: 1.0,
+        syn_scale: 1.0,
+        tau_syn: 5.0,
+        tau_ou: 5.0,
+        bg_mu: 0.0,
+        bg_sigma: 1.0, // mild noise; exploration comes from explicit action-babbling
+        plastic: true,
+        tau_pre: 20.0,
+        tau_post: 20.0,
+        tau_elig: 200.0,
+        a_plus: 1.0,
+        a_minus: 0.0, // Hebbian (non-negative) eligibility; reward's sign alone
+        lr: 0.03,     //   decides potentiation vs depression (avoids sign flips)
+        w_max: 4.0,
+    };
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x1EA2);
+
+    let drive = 12.0f32;
+    let bias = 6.0f32; // exploratory nudge that makes one output group "try" an action
+    let set_cue = |cue: usize| -> Vec<f32> {
+        let mut i_ext = vec![0.0f32; n as usize];
+        let lo = cue * group;
+        for v in i_ext[lo..lo + group].iter_mut() {
+            *v = drive;
+        }
+        i_ext
+    };
+    // cue drive + an exploratory bias onto output group `act` (0=X, 1=Y)
+    let set_cue_act = |cue: usize, act: usize| -> Vec<f32> {
+        let mut i_ext = set_cue(cue);
+        let lo = n_in + act * group;
+        for v in i_ext[lo..lo + group].iter_mut() {
+            *v = bias;
+        }
+        i_ext
+    };
+    let out_groups = |counts: &[u32]| -> [u32; 2] {
+        let x: u32 = counts[n_in..n_in + group].iter().sum();
+        let y: u32 = counts[n_in + group..n_in + 2 * group].iter().sum();
+        [x, y]
+    };
+    // mean weight of the four input-block → output-group pathways: AX, AY, BX, BY
+    let blocks = |w: &[f32]| -> [f32; 4] {
+        let mut sum = [0.0f64; 4];
+        let mut cnt = [0u32; 4];
+        for o in 0..n_out {
+            let og = if o < group { 0 } else { 1 };
+            for j in 0..n_in {
+                let ib = if j < group { 0 } else { 1 };
+                let b = ib * 2 + og; // AX=0, AY=1, BX=2, BY=3
+                sum[b] += w[out_syn_base[o] + j] as f64;
+                cnt[b] += 1;
+            }
+        }
+        let mut out = [0.0f32; 4];
+        for b in 0..4 {
+            out[b] = (sum[b] / cnt[b].max(1) as f64) as f32;
+        }
+        out
+    };
+    // Gentle, bias-free probe: drive the cue near threshold so the learned
+    // weight gap (not raw drive) decides which output group wins.
+    let probe_drive = 6.0f32;
+    let probe = |cue: usize| -> [u32; 2] {
+        let mut i_ext = vec![0.0f32; n as usize];
+        let lo = cue * group;
+        for v in i_ext[lo..lo + group].iter_mut() {
+            *v = probe_drive;
+        }
+        brain.set_i_ext(&i_ext);
+        brain.set_reward(0.0);
+        brain.reset_counts();
+        brain.step_network(80); // no plasticity kernel → weights frozen
+        out_groups(&brain.read_spike_counts())
+    };
+
+    let w0 = blocks(&brain.read_weights());
+    let before_a = probe(0);
+    let before_b = probe(1);
+
+    let lesson = AssocLesson::default();
+    let mut rng = Rng::new(0xBEEF_F00D);
+    let trials = 800usize;
+    let mut correct = 0usize;
+    let mut correct_late = 0usize; // accuracy over the last quarter (post-learning)
+    for t in 0..trials {
+        let cue = t % 2;
+        // explore: randomly "try" one action this trial (action babbling)
+        let act = if rng.f32() < 0.5 { 0 } else { 1 };
+        brain.reset_elig();
+        brain.reset_traces();
+        // cue + exploratory action window: eligibility builds, no reward yet
+        brain.set_reward(0.0);
+        brain.set_i_ext(&set_cue_act(cue, act));
+        brain.reset_counts();
+        brain.step_learn(40);
+        let outs = out_groups(&brain.read_spike_counts());
+        // Teacher rewards the action the student actually took (its winner).
+        let r = lesson.reward(cue, &outs);
+        correct += (lesson.winner(&outs) == Some(cue)) as usize;
+        // reward window: dopamine turns eligibility into weight change (inputs off)
+        brain.set_i_ext(&vec![0.0f32; n as usize]);
+        brain.set_reward(r);
+        brain.step_learn(12);
+    }
+    brain.set_reward(0.0);
+
+    // Final unprompted policy: bias-free probes on the trained weights.
+    let eval_trials = 200usize;
+    for e in 0..eval_trials {
+        let cue = e % 2;
+        correct_late += (lesson.winner(&probe(cue)) == Some(cue)) as usize;
+    }
+    let late_trials = eval_trials;
+
+    let w1 = blocks(&brain.read_weights());
+    let after_a = probe(0);
+    let after_b = probe(1);
+
+    println!("mean weight       AX    AY    BX    BY");
+    println!("  before          {:.2}  {:.2}  {:.2}  {:.2}", w0[0], w0[1], w0[2], w0[3]);
+    println!("  after           {:.2}  {:.2}  {:.2}  {:.2}", w1[0], w1[1], w1[2], w1[3]);
+    println!("behavior (output X spikes vs Y spikes):");
+    println!(
+        "  cue A  before X{:<4} Y{:<4}  after X{:<4} Y{:<4}   (want X>Y)",
+        before_a[0], before_a[1], after_a[0], after_a[1]
+    );
+    println!(
+        "  cue B  before X{:<4} Y{:<4}  after X{:<4} Y{:<4}   (want Y>X)",
+        before_b[0], before_b[1], after_b[0], after_b[1]
+    );
+    let late_pct = 100.0 * correct_late as f32 / late_trials.max(1) as f32;
+    println!(
+        "exploration reward rate: {}/{}    final unprompted policy accuracy: {}/{} ({:.0}%)",
+        correct, trials, correct_late, late_trials, late_pct
+    );
+
+    let weights_ok = w1[0] > w1[1] && w1[3] > w1[2];
+    let behavior_ok = after_a[0] > after_a[1] && after_b[1] > after_b[0];
+    let policy_ok = late_pct >= 80.0;
+    println!(
+        "verdict: {}",
+        if weights_ok && behavior_ok && policy_ok {
+            "PASS — reward alone taught cue A->X and cue B->Y"
+        } else if weights_ok && behavior_ok {
+            "PASS (weak) — correct associations, policy accuracy below target"
+        } else if weights_ok {
+            "PARTIAL — weights diverged correctly but behavior weak"
+        } else {
+            "FAIL — no correct association formed"
+        }
+    );
+}
+
 fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for i in 1..v.len() {
@@ -439,6 +664,10 @@ fn main() {
     }
     if args.motortest {
         motortest(&gpu, &cfg);
+        return;
+    }
+    if args.learntest {
+        learntest(&gpu, &cfg);
         return;
     }
 

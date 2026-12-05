@@ -14,6 +14,19 @@ struct Params {
     bg_mu: f32,
     bg_sigma: f32,
     _pad: f32,
+    // ── Phase 4 plasticity (reward-modulated STDP) ──
+    tau_pre: f32,   // presynaptic trace decay
+    tau_post: f32,  // postsynaptic trace decay
+    tau_elig: f32,  // eligibility trace decay
+    a_plus: f32,    // LTP magnitude (pre-before-post)
+    a_minus: f32,   // LTD magnitude (post-before-pre)
+    lr: f32,        // learning rate
+    reward: f32,    // global neuromodulator this step (0 = no weight change)
+    w_max: f32,     // excitatory weight ceiling
+    plastic: u32,   // 1 = plasticity kernels active
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
 };
 
 @group(0) @binding(0)  var<uniform> P: Params;
@@ -29,7 +42,10 @@ struct Params {
 @group(0) @binding(10) var<storage, read_write> rng_state: array<u32>;
 @group(0) @binding(11) var<storage, read> post_offsets: array<u32>;
 @group(0) @binding(12) var<storage, read> pre_index: array<u32>;
-@group(0) @binding(13) var<storage, read> weight: array<f32>;
+@group(0) @binding(13) var<storage, read_write> weight: array<f32>;
+@group(0) @binding(14) var<storage, read_write> pre_trace: array<f32>;
+@group(0) @binding(15) var<storage, read_write> post_trace: array<f32>;
+@group(0) @binding(16) var<storage, read_write> elig: array<f32>;
 
 // ── PRNG (xorshift32 + Box–Muller) ──────────────────────────────────────────
 fn xorshift32(s: u32) -> u32 {
@@ -108,4 +124,57 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     v[i] = vv;
     u[i] = uu;
     spike[i] = s;
+}
+
+// ── Reward-modulated STDP (three-factor learning) ────────────────────────────
+// Post-centric, like gather. For each post neuron i and each incoming excitatory
+// synapse s (pre = pre_index[s]):
+//   eligibility decays, gains A+·pre_trace on a post spike (LTP: pre→post),
+//   loses A-·post_trace on a pre spike (LTD: post→pre). The weight then moves by
+//   lr·reward·eligibility — so a global reward turns recent coincidences into
+//   lasting change (dopamine-gated Hebbian learning). Inhibitory synapses fixed.
+// Traces read here are from the PREVIOUS step; `traces` updates them afterwards,
+// so a spike never potentiates with itself.
+@compute @workgroup_size(256)
+fn plasticity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= P.n) { return; }
+    if (P.plastic == 0u) { return; }
+    if (type_id[i] != 0u) { return; } // learn only at excitatory→excitatory synapses
+
+    let post_sp = spike[i];
+    let post_tr = post_trace[i];
+    let start = post_offsets[i];
+    let end = post_offsets[i + 1u];
+    let decay_e = exp(-P.dt / P.tau_elig);
+    let rstep = P.lr * P.reward;
+
+    for (var s = start; s < end; s = s + 1u) {
+        let pre = pre_index[s];
+        if (type_id[pre] != 0u) { continue; } // only excitatory synapses learn
+
+        var e = elig[s] * decay_e;
+        if (post_sp == 1u) { e += P.a_plus * pre_trace[pre]; }
+        if (spike[pre] == 1u) { e -= P.a_minus * post_tr; }
+        elig[s] = e;
+
+        if (rstep != 0.0) {
+            weight[s] = clamp(weight[s] + rstep * e, 0.0, P.w_max);
+        }
+    }
+}
+
+// ── pre/post spike traces (exponential, +1 on spike) ─────────────────────────
+@compute @workgroup_size(256)
+fn traces(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= P.n) { return; }
+    var pr = pre_trace[i] * exp(-P.dt / P.tau_pre);
+    var po = post_trace[i] * exp(-P.dt / P.tau_post);
+    if (spike[i] == 1u) {
+        pr += 1.0;
+        po += 1.0;
+    }
+    pre_trace[i] = pr;
+    post_trace[i] = po;
 }

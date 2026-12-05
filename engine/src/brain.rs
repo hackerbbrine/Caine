@@ -17,7 +17,23 @@ struct Params {
     bg_mu: f32,
     bg_sigma: f32,
     _pad: f32,
+    // Phase 4 plasticity
+    tau_pre: f32,
+    tau_post: f32,
+    tau_elig: f32,
+    a_plus: f32,
+    a_minus: f32,
+    lr: f32,
+    reward: f32,
+    w_max: f32,
+    plastic: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
 }
+
+// byte offset of `reward` within Params (field index 14 → 14*4).
+const REWARD_OFFSET: u64 = 14 * 4;
 
 #[derive(Clone, Copy)]
 pub struct BrainScalars {
@@ -27,6 +43,15 @@ pub struct BrainScalars {
     pub tau_ou: f32,
     pub bg_mu: f32,
     pub bg_sigma: f32,
+    // plasticity
+    pub plastic: bool,
+    pub tau_pre: f32,
+    pub tau_post: f32,
+    pub tau_elig: f32,
+    pub a_plus: f32,
+    pub a_minus: f32,
+    pub lr: f32,
+    pub w_max: f32,
 }
 
 impl BrainScalars {
@@ -38,10 +63,52 @@ impl BrainScalars {
             tau_ou: cfg.tau_ou_ms,
             bg_mu: cfg.bg_mu,
             bg_sigma: cfg.bg_sigma,
+            plastic: cfg.stdp_enabled,
+            tau_pre: cfg.tau_pre_ms,
+            tau_post: cfg.tau_post_ms,
+            tau_elig: cfg.tau_elig_ms,
+            a_plus: cfg.stdp_a_plus,
+            a_minus: cfg.stdp_a_minus,
+            lr: cfg.stdp_lr,
+            w_max: cfg.w_max,
         }
     }
     pub fn quiet(dt: f32) -> Self {
-        BrainScalars { dt, syn_scale: 1.0, tau_syn: 5.0, tau_ou: 5.0, bg_mu: 0.0, bg_sigma: 0.0 }
+        BrainScalars {
+            dt,
+            syn_scale: 1.0,
+            tau_syn: 5.0,
+            tau_ou: 5.0,
+            bg_mu: 0.0,
+            bg_sigma: 0.0,
+            plastic: false,
+            tau_pre: 20.0,
+            tau_post: 20.0,
+            tau_elig: 200.0,
+            a_plus: 1.0,
+            a_minus: 1.0,
+            lr: 0.01,
+            w_max: 4.0,
+        }
+    }
+    /// Learning-enabled variant with explicit plasticity constants.
+    pub fn learning(dt: f32, bg_mu: f32, bg_sigma: f32, cfg: &Config) -> Self {
+        BrainScalars {
+            dt,
+            syn_scale: cfg.syn_scale,
+            tau_syn: cfg.tau_syn_ms,
+            tau_ou: cfg.tau_ou_ms,
+            bg_mu,
+            bg_sigma,
+            plastic: true,
+            tau_pre: cfg.tau_pre_ms,
+            tau_post: cfg.tau_post_ms,
+            tau_elig: cfg.tau_elig_ms,
+            a_plus: cfg.stdp_a_plus,
+            a_minus: cfg.stdp_a_minus,
+            lr: cfg.stdp_lr,
+            w_max: cfg.w_max,
+        }
     }
 }
 
@@ -148,11 +215,19 @@ pub struct Brain {
     offsets_buf: wgpu::Buffer,
     pre_buf: wgpu::Buffer,
     weight_buf: wgpu::Buffer,
+    pre_trace_buf: wgpu::Buffer,
+    post_trace_buf: wgpu::Buffer,
+    elig_buf: wgpu::Buffer,
+
+    synapses: u32,
+    plastic: bool,
 
     bind_group: wgpu::BindGroup,
     integrate: wgpu::ComputePipeline,
     noise: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    plasticity: wgpu::ComputePipeline,
+    traces: wgpu::ComputePipeline,
 }
 
 impl Brain {
@@ -195,6 +270,18 @@ impl Brain {
             bg_mu: sc.bg_mu,
             bg_sigma: sc.bg_sigma,
             _pad: 0.0,
+            tau_pre: sc.tau_pre,
+            tau_post: sc.tau_post,
+            tau_elig: sc.tau_elig,
+            a_plus: sc.a_plus,
+            a_minus: sc.a_minus,
+            lr: sc.lr,
+            reward: 0.0,
+            w_max: sc.w_max,
+            plastic: sc.plastic as u32,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
         };
 
         let mk = |label: &str, contents: &[u8]| {
@@ -226,14 +313,19 @@ impl Brain {
         let offsets_buf = mk("post_offsets", bytemuck::cast_slice(&conn.offsets));
         let pre_buf = mk("pre_index", bytemuck::cast_slice(&conn.pre_index));
         let weight_buf = mk("weight", bytemuck::cast_slice(&conn.weight));
+        let e = conn.pre_index.len().max(1);
+        let pre_trace_buf = mk("pre_trace", bytemuck::cast_slice(&vec![0.0f32; nn]));
+        let post_trace_buf = mk("post_trace", bytemuck::cast_slice(&vec![0.0f32; nn]));
+        let elig_buf = mk("elig", bytemuck::cast_slice(&vec![0.0f32; e]));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("brain.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/brain.wgsl").into()),
         });
 
-        let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12 | 13);
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..14u32)
+        // weight (13) is now read_write (plasticity writes it).
+        let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12);
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..17u32)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -274,6 +366,9 @@ impl Brain {
             &offsets_buf,
             &pre_buf,
             &weight_buf,
+            &pre_trace_buf,
+            &post_trace_buf,
+            &elig_buf,
         ];
         let bg_entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
@@ -307,6 +402,8 @@ impl Brain {
         let integrate = mk_pipe("integrate");
         let noise = mk_pipe("noise");
         let gather = mk_pipe("gather");
+        let plasticity = mk_pipe("plasticity");
+        let traces = mk_pipe("traces");
 
         Brain {
             device: device.clone(),
@@ -326,10 +423,17 @@ impl Brain {
             offsets_buf,
             pre_buf,
             weight_buf,
+            pre_trace_buf,
+            post_trace_buf,
+            elig_buf,
+            synapses: e as u32,
+            plastic: sc.plastic,
             bind_group,
             integrate,
             noise,
             gather,
+            plasticity,
+            traces,
         }
     }
 
@@ -421,5 +525,85 @@ impl Brain {
 
     pub fn read_spike(&self) -> Vec<u32> {
         self.read_u32(&self.spike_buf)
+    }
+
+    pub fn synapses(&self) -> u32 {
+        self.synapses
+    }
+
+    /// Set the global reward (neuromodulator) applied to weight updates.
+    pub fn set_reward(&self, reward: f32) {
+        self.queue.write_buffer(&self.params_buf, REWARD_OFFSET, &reward.to_le_bytes());
+    }
+
+    pub fn reset_elig(&self) {
+        self.queue
+            .write_buffer(&self.elig_buf, 0, bytemuck::cast_slice(&vec![0.0f32; self.synapses as usize]));
+    }
+
+    pub fn reset_traces(&self) {
+        let z = vec![0.0f32; self.n as usize];
+        self.queue.write_buffer(&self.pre_trace_buf, 0, bytemuck::cast_slice(&z));
+        self.queue.write_buffer(&self.post_trace_buf, 0, bytemuck::cast_slice(&z));
+    }
+
+    /// Full learning step: noise → gather → integrate → plasticity → traces.
+    /// Weight change happens only when reward != 0 (set via set_reward).
+    pub fn step_learn(&self, steps: u32) {
+        let wg = self.wg();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("learn") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("learn-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for _ in 0..steps {
+                pass.set_pipeline(&self.noise);
+                pass.dispatch_workgroups(wg, 1, 1);
+                pass.set_pipeline(&self.gather);
+                pass.dispatch_workgroups(wg, 1, 1);
+                pass.set_pipeline(&self.integrate);
+                pass.dispatch_workgroups(wg, 1, 1);
+                pass.set_pipeline(&self.plasticity);
+                pass.dispatch_workgroups(wg, 1, 1);
+                pass.set_pipeline(&self.traces);
+                pass.dispatch_workgroups(wg, 1, 1);
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    pub fn read_weights(&self) -> Vec<f32> {
+        self.read_f32_count(&self.weight_buf, self.synapses as usize)
+    }
+
+    fn read_f32_count(&self, buf: &wgpu::Buffer, count: usize) -> Vec<f32> {
+        let size = (count as u64) * 4;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staging-f32"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, size);
+        self.queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+        let data = slice.get_mapped_range().expect("map read");
+        let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging.unmap();
+        out
+    }
+
+    /// Silence `plastic` field usage warning: whether plasticity is enabled.
+    pub fn is_plastic(&self) -> bool {
+        self.plastic
     }
 }

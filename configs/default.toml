@@ -24,6 +24,17 @@ w_exc          = 0.5
 w_inh          = 3.0
 stdp_enabled   = false
 
+# ── Phase 4 reward-modulated STDP ─────────────────
+# Three-factor learning: eligibility traces × a global reward (the Teacher's
+# signal) gate excitatory→excitatory weight change.
+tau_pre_ms     = 20.0     # presynaptic spike-trace decay
+tau_post_ms    = 20.0     # postsynaptic spike-trace decay
+tau_elig_ms    = 200.0    # eligibility-trace decay (bridges action→reward delay)
+stdp_a_plus    = 1.0      # LTP magnitude
+stdp_a_minus   = 1.0      # LTD magnitude
+stdp_lr        = 0.01     # learning rate (scales reward · eligibility)
+w_max          = 4.0      # excitatory weight ceiling
+
 # ── Phase 2 senses ────────────────────────────────
 # Input neurons = first (sense_vec_n + audio_channels + 2*eye_w*eye_h) of the
 # population, routed into cortical regions by SensoryLayout.

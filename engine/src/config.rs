@@ -28,6 +28,15 @@ pub struct Config {
     pub w_inh: f32,         // inhibitory synapse weight magnitude (applied negative)
     pub stdp_enabled: bool,
 
+    // ── Phase 4 reward-modulated STDP ──────────────────────────────────
+    pub tau_pre_ms: f32,    // presynaptic spike-trace decay
+    pub tau_post_ms: f32,   // postsynaptic spike-trace decay
+    pub tau_elig_ms: f32,   // eligibility-trace decay
+    pub stdp_a_plus: f32,   // LTP magnitude
+    pub stdp_a_minus: f32,  // LTD magnitude
+    pub stdp_lr: f32,       // learning rate (scales reward·eligibility)
+    pub w_max: f32,         // excitatory weight ceiling
+
     // ── Phase 2 senses ─────────────────────────────────────────────────
     // Input neurons occupy the first slice of the population, partitioned into
     // cortical regions by SensoryLayout. The remainder is interior brain.
@@ -71,6 +80,14 @@ impl Default for Config {
             w_exc: 0.5,
             w_inh: 3.0,
             stdp_enabled: false,
+
+            tau_pre_ms: 20.0,
+            tau_post_ms: 20.0,
+            tau_elig_ms: 200.0,
+            stdp_a_plus: 1.0,
+            stdp_a_minus: 1.0,
+            stdp_lr: 0.01,
+            w_max: 4.0,
 
             sense_vec_n: 128,
             audio_channels: 32,
