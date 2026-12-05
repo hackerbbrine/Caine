@@ -12,6 +12,7 @@ mod gpu;
 mod motor;
 mod rng;
 mod sensory;
+mod snapshot;
 mod teacher;
 
 use brain::Brain;
@@ -33,6 +34,9 @@ struct Args {
     regiontest: bool,
     motortest: bool,
     learntest: bool,
+    snaptest: bool,
+    save: Option<String>,
+    load: Option<String>,
     n_override: Option<u32>,
 }
 
@@ -47,6 +51,9 @@ fn parse_args() -> Args {
         regiontest: false,
         motortest: false,
         learntest: false,
+        snaptest: false,
+        save: None,
+        load: None,
         n_override: None,
     };
     let mut it = std::env::args().skip(1);
@@ -59,6 +66,9 @@ fn parse_args() -> Args {
             "--regiontest" => a.regiontest = true,
             "--motortest" => a.motortest = true,
             "--learntest" => a.learntest = true,
+            "--snaptest" => a.snaptest = true,
+            "--save" => a.save = it.next(),
+            "--load" => a.load = it.next(),
             "--config" => a.config = it.next().unwrap_or(a.config.clone()),
             "--n" => a.n_override = it.next().and_then(|s| s.parse().ok()),
             "--ticks" => a.ticks = it.next().and_then(|s| s.parse().ok()),
@@ -624,6 +634,77 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
     );
 }
 
+/// Persistence round-trip: run a plastic network, snapshot it, reload into a
+/// fresh brain, then advance both identically and confirm they stay bit-for-bit
+/// in lock-step — proving save/load preserves dynamics, weights, and RNG.
+fn snaptest(gpu: &Gpu, cfg: &Config) {
+    println!("\n=== snapshot save/load round-trip ===");
+    let n = 2000u32;
+    let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
+    let mut rng = Rng::new(cfg.seed ^ 0xEE11);
+    let type_id: Vec<u32> =
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+    let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
+    let mut sc = brain::BrainScalars::from_config(cfg);
+    sc.plastic = true;
+    sc.bg_mu = cfg.bg_mu;
+    sc.bg_sigma = cfg.bg_sigma;
+
+    let a = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed);
+    // exercise dynamics + learning so every buffer is non-trivial
+    a.set_reward(0.2);
+    a.step_learn(150);
+
+    let path = std::env::temp_dir().join("caine_snaptest.bin");
+    let path = path.to_string_lossy().to_string();
+    let state = a.read_state();
+    snapshot::save(&path, n, cfg.seed, &sc, &type_id, &positions, &conn, &state)
+        .expect("save");
+    let file_mb = std::fs::metadata(&path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
+    println!("saved {} ({:.2} MB, {} synapses)", path, file_mb, state.weight.len());
+
+    let snap = snapshot::load(&path).expect("load");
+    assert_eq!(snap.n, n);
+    let b = Brain::new(
+        &gpu.device,
+        &gpu.queue,
+        snap.n,
+        &snap.type_id,
+        &snap.connectivity(),
+        snap.scalars,
+        snap.seed,
+    );
+    b.restore(&snap.state);
+
+    // advance both identically; they must produce identical spikes
+    a.set_reward(0.0);
+    b.set_reward(0.0);
+    a.reset_counts();
+    b.reset_counts();
+    a.step_network(120);
+    b.step_network(120);
+    let ca = a.read_spike_counts();
+    let cb = b.read_spike_counts();
+    let mismatches = ca.iter().zip(&cb).filter(|(x, y)| x != y).count();
+    let total_a: u64 = ca.iter().map(|&c| c as u64).sum();
+
+    // weights must match exactly right after restore
+    let wa = a.read_weights();
+    let wb = b.read_weights();
+    let wmis = wa.iter().zip(&wb).filter(|(x, y)| x != y).count();
+
+    println!("post-reload: {} spikes over 120 ms, spike-count mismatches {}/{}", total_a, mismatches, n);
+    println!("weight mismatches after restore: {}/{}", wmis, wa.len());
+    println!(
+        "verdict: {}",
+        if mismatches == 0 && wmis == 0 && total_a > 0 {
+            "PASS — reloaded brain is identical and resumes in lock-step"
+        } else {
+            "FAIL — snapshot did not round-trip exactly"
+        }
+    );
+}
+
 fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for i in 1..v.len() {
@@ -637,7 +718,10 @@ fn argmax(v: &[f32]) -> usize {
 fn main() {
     let args = parse_args();
     println!("=== Caine Engine (Phase 0) ===");
-    let cfg = Config::load(&args.config);
+    let mut cfg = Config::load(&args.config);
+    if let Some(n) = args.n_override {
+        cfg.neuron_count = n; // --n overrides config for the live/save/load path
+    }
     println!(
         "neurons     : {}   tick_hz: {}   seed: {:#x}",
         cfg.neuron_count, cfg.tick_hz, cfg.seed
@@ -670,28 +754,42 @@ fn main() {
         learntest(&gpu, &cfg);
         return;
     }
+    if args.snaptest {
+        snaptest(&gpu, &cfg);
+        return;
+    }
 
-    let n = cfg.neuron_count as usize;
-    let positions = scatter_positions(n, cfg.volume_radius, cfg.seed);
-    let mut rng = Rng::new(cfg.seed ^ 0xEE11);
-    let type_id: Vec<u32> =
-        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
-    println!("building connectivity for {n} neurons...");
-    let conn = brain::build_connectivity(n, &positions, &type_id, &cfg, cfg.seed);
-    println!(
-        "synapses    : {} (avg in-degree {:.1})",
-        conn.synapses(),
-        conn.synapses() as f32 / n as f32
-    );
-    let brain = Brain::new(
-        &gpu.device,
-        &gpu.queue,
-        cfg.neuron_count,
-        &type_id,
-        &conn,
-        brain::BrainScalars::from_config(&cfg),
-        cfg.seed,
-    );
+    // Build fresh from config, or resume from a snapshot (--load).
+    let (n, positions, type_id, conn, scalars, seed, brain) = match args.load.as_deref() {
+        Some(path) => match snapshot::load(path) {
+            Ok(snap) => {
+                let nn = snap.n as usize;
+                println!(
+                    "resume      : loaded {} ({} neurons, {} synapses)",
+                    path,
+                    nn,
+                    snap.state.weight.len()
+                );
+                let conn = snap.connectivity();
+                let brain = Brain::new(
+                    &gpu.device,
+                    &gpu.queue,
+                    snap.n,
+                    &snap.type_id,
+                    &conn,
+                    snap.scalars,
+                    snap.seed,
+                );
+                brain.restore(&snap.state);
+                (nn, snap.positions, snap.type_id, conn, snap.scalars, snap.seed, brain)
+            }
+            Err(e) => {
+                eprintln!("resume      : failed to load {path}: {e}; starting fresh");
+                build_fresh(&gpu, &cfg)
+            }
+        },
+        None => build_fresh(&gpu, &cfg),
+    };
 
     // Sensory system: partition the first slice of neurons into cortical regions
     // and build the encoders that drive them. Synthetic stimuli stand in for
@@ -751,7 +849,7 @@ fn main() {
         println!("mode        : headless (no bridge)");
         None
     } else {
-        match Bridge::create(cfg.neuron_count, sens_sizes) {
+        match Bridge::create(n as u32, sens_sizes) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("bridge      : failed ({e}); continuing headless");
@@ -858,4 +956,38 @@ fn main() {
             std::thread::sleep(rem);
         }
     }
+
+    // Persist the brain on clean exit (--save).
+    if let Some(path) = args.save.as_deref() {
+        let state = brain.read_state();
+        match snapshot::save(path, n as u32, seed, &scalars, &type_id, &positions, &conn, &state) {
+            Ok(()) => {
+                let mb = std::fs::metadata(path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
+                println!("saved brain : {path} ({mb:.1} MB)");
+            }
+            Err(e) => eprintln!("save failed : {path}: {e}"),
+        }
+    }
+}
+
+/// Build a fresh brain + its scaffolding from config.
+fn build_fresh(
+    gpu: &Gpu,
+    cfg: &Config,
+) -> (usize, Vec<[f32; 3]>, Vec<u32>, brain::Connectivity, brain::BrainScalars, u64, Brain) {
+    let n = cfg.neuron_count as usize;
+    let positions = scatter_positions(n, cfg.volume_radius, cfg.seed);
+    let mut rng = Rng::new(cfg.seed ^ 0xEE11);
+    let type_id: Vec<u32> =
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+    println!("building connectivity for {n} neurons...");
+    let conn = brain::build_connectivity(n, &positions, &type_id, cfg, cfg.seed);
+    println!(
+        "synapses    : {} (avg in-degree {:.1})",
+        conn.synapses(),
+        conn.synapses() as f32 / n as f32
+    );
+    let scalars = brain::BrainScalars::from_config(cfg);
+    let brain = Brain::new(&gpu.device, &gpu.queue, cfg.neuron_count, &type_id, &conn, scalars, cfg.seed);
+    (n, positions, type_id, conn, scalars, cfg.seed, brain)
 }

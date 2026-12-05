@@ -602,8 +602,59 @@ impl Brain {
         out
     }
 
-    /// Silence `plastic` field usage warning: whether plasticity is enabled.
+    /// Whether plasticity is enabled for this brain.
     pub fn is_plastic(&self) -> bool {
         self.plastic
     }
+
+    fn read_f32(&self, buf: &wgpu::Buffer, count: usize) -> Vec<f32> {
+        self.read_f32_count(buf, count)
+    }
+
+    /// Snapshot every mutable GPU buffer (for persistence).
+    pub fn read_state(&self) -> BrainState {
+        let n = self.n as usize;
+        let e = self.synapses as usize;
+        BrainState {
+            v: self.read_f32(&self.v_buf, n),
+            u: self.read_f32(&self.u_buf, n),
+            i_syn: self.read_f32(&self.i_syn_buf, n),
+            i_bg: self.read_f32(&self.i_bg_buf, n),
+            rng_state: self.read_u32(&self.rng_buf),
+            spike: self.read_u32(&self.spike_buf),
+            weight: self.read_f32(&self.weight_buf, e),
+            pre_trace: self.read_f32(&self.pre_trace_buf, n),
+            post_trace: self.read_f32(&self.post_trace_buf, n),
+            elig: self.read_f32(&self.elig_buf, e),
+        }
+    }
+
+    /// Overwrite the mutable GPU buffers from a snapshot (resume).
+    pub fn restore(&self, s: &BrainState) {
+        let q = &self.queue;
+        q.write_buffer(&self.v_buf, 0, bytemuck::cast_slice(&s.v));
+        q.write_buffer(&self.u_buf, 0, bytemuck::cast_slice(&s.u));
+        q.write_buffer(&self.i_syn_buf, 0, bytemuck::cast_slice(&s.i_syn));
+        q.write_buffer(&self.i_bg_buf, 0, bytemuck::cast_slice(&s.i_bg));
+        q.write_buffer(&self.rng_buf, 0, bytemuck::cast_slice(&s.rng_state));
+        q.write_buffer(&self.spike_buf, 0, bytemuck::cast_slice(&s.spike));
+        q.write_buffer(&self.weight_buf, 0, bytemuck::cast_slice(&s.weight));
+        q.write_buffer(&self.pre_trace_buf, 0, bytemuck::cast_slice(&s.pre_trace));
+        q.write_buffer(&self.post_trace_buf, 0, bytemuck::cast_slice(&s.post_trace));
+        q.write_buffer(&self.elig_buf, 0, bytemuck::cast_slice(&s.elig));
+    }
+}
+
+/// A full snapshot of a brain's mutable state (dynamics + learned weights).
+pub struct BrainState {
+    pub v: Vec<f32>,
+    pub u: Vec<f32>,
+    pub i_syn: Vec<f32>,
+    pub i_bg: Vec<f32>,
+    pub rng_state: Vec<u32>,
+    pub spike: Vec<u32>,
+    pub weight: Vec<f32>,
+    pub pre_trace: Vec<f32>,
+    pub post_trace: Vec<f32>,
+    pub elig: Vec<f32>,
 }

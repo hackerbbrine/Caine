@@ -1,0 +1,186 @@
+//! Brain persistence: dump the whole brain (connectivity, dynamics, learned
+//! weights, RNG) to a file and resume from it, so learning survives a restart.
+//! Flat little-endian binary; no external format deps.
+
+use crate::brain::{BrainScalars, BrainState, Connectivity};
+use std::io::{self, Read, Write};
+
+const MAGIC: u32 = 0x5053_4e43; // "CNSP"
+const VERSION: u32 = 1;
+
+/// Everything needed to reconstruct a running brain.
+pub struct Snapshot {
+    pub n: u32,
+    pub seed: u64,
+    pub scalars: BrainScalars,
+    pub type_id: Vec<u32>,
+    pub positions: Vec<[f32; 3]>,
+    pub offsets: Vec<u32>,
+    pub pre_index: Vec<u32>,
+    pub state: BrainState,
+}
+
+impl Snapshot {
+    pub fn connectivity(&self) -> Connectivity {
+        Connectivity {
+            offsets: self.offsets.clone(),
+            pre_index: self.pre_index.clone(),
+            weight: self.state.weight.clone(),
+        }
+    }
+}
+
+fn wu32(w: &mut impl Write, v: u32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn wu64(w: &mut impl Write, v: u64) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn wf32(w: &mut impl Write, v: f32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn wslice<T: bytemuck::Pod>(w: &mut impl Write, s: &[T]) -> io::Result<()> {
+    w.write_all(bytemuck::cast_slice(s))
+}
+
+pub fn save(
+    path: &str,
+    n: u32,
+    seed: u64,
+    sc: &BrainScalars,
+    type_id: &[u32],
+    positions: &[[f32; 3]],
+    conn: &Connectivity,
+    state: &BrainState,
+) -> io::Result<()> {
+    let f = std::fs::File::create(path)?;
+    let mut w = io::BufWriter::new(f);
+    let e = state.weight.len() as u32;
+
+    wu32(&mut w, MAGIC)?;
+    wu32(&mut w, VERSION)?;
+    wu32(&mut w, n)?;
+    wu32(&mut w, e)?;
+    wu64(&mut w, seed)?;
+
+    for v in [
+        sc.dt, sc.syn_scale, sc.tau_syn, sc.tau_ou, sc.bg_mu, sc.bg_sigma,
+        sc.tau_pre, sc.tau_post, sc.tau_elig, sc.a_plus, sc.a_minus, sc.lr, sc.w_max,
+    ] {
+        wf32(&mut w, v)?;
+    }
+    wu32(&mut w, sc.plastic as u32)?;
+
+    wslice(&mut w, type_id)?;
+    wslice(&mut w, positions)?;
+    wslice(&mut w, &conn.offsets)?;
+    wslice(&mut w, &conn.pre_index)?;
+    wslice(&mut w, &state.v)?;
+    wslice(&mut w, &state.u)?;
+    wslice(&mut w, &state.i_syn)?;
+    wslice(&mut w, &state.i_bg)?;
+    wslice(&mut w, &state.rng_state)?;
+    wslice(&mut w, &state.spike)?;
+    wslice(&mut w, &state.weight)?;
+    wslice(&mut w, &state.pre_trace)?;
+    wslice(&mut w, &state.post_trace)?;
+    wslice(&mut w, &state.elig)?;
+    w.flush()?;
+    Ok(())
+}
+
+// ── reader over an in-memory byte buffer ─────────────────────────────────────
+struct Cur<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+impl<'a> Cur<'a> {
+    fn u32(&mut self) -> u32 {
+        let v = u32::from_le_bytes(self.b[self.p..self.p + 4].try_into().unwrap());
+        self.p += 4;
+        v
+    }
+    fn u64(&mut self) -> u64 {
+        let v = u64::from_le_bytes(self.b[self.p..self.p + 8].try_into().unwrap());
+        self.p += 8;
+        v
+    }
+    fn f32(&mut self) -> f32 {
+        f32::from_bits(self.u32())
+    }
+    fn vec_u32(&mut self, n: usize) -> Vec<u32> {
+        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 4]).to_vec();
+        self.p += n * 4;
+        out
+    }
+    fn vec_f32(&mut self, n: usize) -> Vec<f32> {
+        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 4]).to_vec();
+        self.p += n * 4;
+        out
+    }
+    fn vec_pos(&mut self, n: usize) -> Vec<[f32; 3]> {
+        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 12]).to_vec();
+        self.p += n * 12;
+        out
+    }
+}
+
+pub fn load(path: &str) -> io::Result<Snapshot> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    let mut c = Cur { b: &bytes, p: 0 };
+
+    if c.u32() != MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot magic"));
+    }
+    let ver = c.u32();
+    if ver != VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot version {ver}, expected {VERSION}"),
+        ));
+    }
+    let n = c.u32();
+    let e = c.u32();
+    let seed = c.u64();
+
+    let dt = c.f32();
+    let syn_scale = c.f32();
+    let tau_syn = c.f32();
+    let tau_ou = c.f32();
+    let bg_mu = c.f32();
+    let bg_sigma = c.f32();
+    let tau_pre = c.f32();
+    let tau_post = c.f32();
+    let tau_elig = c.f32();
+    let a_plus = c.f32();
+    let a_minus = c.f32();
+    let lr = c.f32();
+    let w_max = c.f32();
+    let plastic = c.u32() != 0;
+    let scalars = BrainScalars {
+        dt, syn_scale, tau_syn, tau_ou, bg_mu, bg_sigma,
+        plastic, tau_pre, tau_post, tau_elig, a_plus, a_minus, lr, w_max,
+    };
+
+    let nn = n as usize;
+    let ee = e as usize;
+    let type_id = c.vec_u32(nn);
+    let positions = c.vec_pos(nn);
+    let offsets = c.vec_u32(nn + 1);
+    let pre_index = c.vec_u32(ee);
+    let v = c.vec_f32(nn);
+    let u = c.vec_f32(nn);
+    let i_syn = c.vec_f32(nn);
+    let i_bg = c.vec_f32(nn);
+    let rng_state = c.vec_u32(nn);
+    let spike = c.vec_u32(nn);
+    let weight = c.vec_f32(ee);
+    let pre_trace = c.vec_f32(nn);
+    let post_trace = c.vec_f32(nn);
+    let elig = c.vec_f32(ee);
+
+    let state =
+        BrainState { v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig };
+    Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state })
+}
