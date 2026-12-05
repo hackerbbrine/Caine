@@ -1,22 +1,8 @@
-// Caine Engine ↔ Unity shared-memory bridge client (reader).
-// Matches engine/src/bridge.rs protocol v2. File-backed mmap at
-// %TEMP%/caine_bridge.shm. Newest-wins: always read the buffer named by
-// write_buffer_index.
-//
-// v2 adds a Unity→engine sensory region after the two activity buffers; its
-// byte offset and field sizes are in the header (O_SENS_OFF 0x28, sense_vec
-// 0x2C, audio 0x30, eye_w 0x34, eye_h 0x38). To feed real senses, write the
-// region (sense_vec floats, audio samples, eye_l, eye_r) and set its leading
-// u32 to 1; the engine consumes and clears it each tick. Activity-read path is
-// unchanged from v1. (Senses writer not yet implemented here.)
-//
-// v3 adds an engine→Unity motor region (offset at header O_MOTOR_OFF 0x3C):
-// u32 motor_tick, then f32 activation[6] and u32 pressed[6] for the 6 controls
-// (forward, back, left, right, up, down). The character controller reads these
-// to move Caine. (Motor reader not yet implemented here.)
-//
-// NOTE: written against the verified protocol but not yet run inside Unity
-// (Unity not installed in the dev environment). Verify on first Unity launch.
+// Caine Engine ↔ Unity shared-memory bridge client (protocol v3).
+// File-backed mmap at %TEMP%/caine_bridge.shm. See docs/UNITY_INTEGRATION.md.
+//   - activity (engine→Unity): double-buffered, newest-wins by write_buffer_index
+//   - sensory region (Unity→engine): write senses, set valid=1
+//   - motor region  (engine→Unity): motor_tick, activation[6], pressed[6]
 
 using System;
 using System.IO;
@@ -36,22 +22,30 @@ namespace Caine
 
     public sealed class CaineBridge : IDisposable
     {
+        public const int CONTROLS = 6; // forward, back, left, right, up, down
         const int HEADER = 128, CONTROL = 64, REC = 20;
         const uint MAGIC = 0x4341494E; // "CAIN"
 
         // header offsets
         const long O_TICK = 0x08, O_FLAGS = 0x0C, O_NCOUNT = 0x10,
-                   O_WBUF = 0x18, O_SIMT = 0x20, O_COMMAND = 0x80;
+                   O_WBUF = 0x18, O_SIMT = 0x20,
+                   O_SENS_OFF = 0x28, O_SENS_VEC = 0x2C, O_SENS_AUD = 0x30,
+                   O_SENS_EW = 0x34, O_SENS_EH = 0x38, O_MOTOR_OFF = 0x3C,
+                   O_COMMAND = 0x80;
 
-        // commands
         public const uint CMD_NONE = 0, CMD_PAUSE = 1, CMD_RESUME = 2, CMD_RESET = 3;
 
         MemoryMappedFile _mmf;
         MemoryMappedViewAccessor _acc;
-        long _act0, _act1;
+        long _act0, _act1, _sensOff, _motorOff;
 
         public int NeuronCount { get; private set; }
+        public int SenseVecN { get; private set; }
+        public int AudioSamples { get; private set; }
+        public int EyeW { get; private set; }
+        public int EyeH { get; private set; }
         public uint Tick { get; private set; }
+        public uint MotorTick { get; private set; }
         public float SimTimeMs { get; private set; }
         public bool EngineAlive { get; private set; }
         public bool IsOpen => _acc != null;
@@ -72,14 +66,20 @@ namespace Caine
             if (_acc.ReadUInt32(0x00) != MAGIC) { Debug.LogWarning("[Caine] bad magic"); Close(); return false; }
 
             NeuronCount = (int)_acc.ReadUInt32(O_NCOUNT);
+            SenseVecN = (int)_acc.ReadUInt32(O_SENS_VEC);
+            AudioSamples = (int)_acc.ReadUInt32(O_SENS_AUD);
+            EyeW = (int)_acc.ReadUInt32(O_SENS_EW);
+            EyeH = (int)_acc.ReadUInt32(O_SENS_EH);
             _act0 = HEADER + CONTROL;
             _act1 = _act0 + (long)NeuronCount * REC;
-            Debug.Log($"[Caine] bridge open: {NeuronCount} neurons");
+            _sensOff = _acc.ReadUInt32(O_SENS_OFF);
+            _motorOff = _acc.ReadUInt32(O_MOTOR_OFF);
+            Debug.Log($"[Caine] bridge open: {NeuronCount} neurons, eyes {EyeW}x{EyeH}, " +
+                      $"audio {AudioSamples}, sense_vec {SenseVecN}");
             return true;
         }
 
-        /// Read the fresh frame into dest (length must be >= NeuronCount).
-        /// Returns true if this is a newer tick than last read.
+        /// Read the fresh activity frame into dest (length >= NeuronCount).
         public bool ReadFrame(ActivityRecord[] dest)
         {
             if (_acc == null) return false;
@@ -90,6 +90,48 @@ namespace Caine
             _acc.ReadArray(baseOff, dest, 0, NeuronCount);
             bool isNew = tick != Tick;
             Tick = tick;
+            return isNew;
+        }
+
+        /// Cheaply refresh Tick / SimTimeMs / EngineAlive from the header without
+        /// reading the whole activity frame. Returns false if the bridge is closed.
+        public bool Poll()
+        {
+            if (_acc == null) return false;
+            EngineAlive = (_acc.ReadUInt32(O_FLAGS) & 1) != 0;
+            Tick = _acc.ReadUInt32(O_TICK);
+            SimTimeMs = _acc.ReadSingle(O_SIMT);
+            return true;
+        }
+
+        /// Write Caine's senses to the engine. Arrays may be null to skip a field;
+        /// non-null arrays must match the header sizes. Sets valid=1 last.
+        public void WriteSenses(float[] senseVec, float[] audio, float[] eyeL, float[] eyeR)
+        {
+            if (_acc == null) return;
+            long off = _sensOff + 4; // skip valid
+            if (senseVec != null && SenseVecN > 0) _acc.WriteArray(off, senseVec, 0, SenseVecN);
+            off += 4L * SenseVecN;
+            if (audio != null && AudioSamples > 0) _acc.WriteArray(off, audio, 0, AudioSamples);
+            off += 4L * AudioSamples;
+            int eye = EyeW * EyeH;
+            if (eyeL != null && eye > 0) _acc.WriteArray(off, eyeL, 0, eye);
+            off += 4L * eye;
+            if (eyeR != null && eye > 0) _acc.WriteArray(off, eyeR, 0, eye);
+            _acc.Write(_sensOff, (uint)1); // mark fresh (engine consumes & clears)
+        }
+
+        /// Read the decoded motor state. activation/pressed must be length 6.
+        /// Returns true if a newer motor frame than last read.
+        public bool ReadMotor(float[] activation, uint[] pressed)
+        {
+            if (_acc == null) return false;
+            uint mt = _acc.ReadUInt32(_motorOff);
+            long a = _motorOff + 4;
+            _acc.ReadArray(a, activation, 0, CONTROLS);
+            _acc.ReadArray(a + 4L * CONTROLS, pressed, 0, CONTROLS);
+            bool isNew = mt != MotorTick;
+            MotorTick = mt;
             return isNew;
         }
 
