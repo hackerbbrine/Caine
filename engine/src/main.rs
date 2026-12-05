@@ -478,7 +478,7 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
     let mut offsets = vec![0u32; n as usize + 1];
     let mut pre_index = Vec::new();
     let mut weight = Vec::new();
-    let mut edge = |p: usize, w: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
+    let edge = |p: usize, w: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
         pi.push(p as u32);
         ww.push(w);
     };
@@ -746,7 +746,7 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
     let mut offsets = vec![0u32; n as usize + 1];
     let mut pre_index = Vec::new();
     let mut weight = Vec::new();
-    let mut edge = |p: usize, wt: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
+    let edge = |p: usize, wt: f32, pi: &mut Vec<u32>, ww: &mut Vec<f32>| {
         pi.push(p as u32);
         ww.push(wt);
     };

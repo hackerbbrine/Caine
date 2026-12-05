@@ -91,25 +91,6 @@ impl BrainScalars {
             w_max: 4.0,
         }
     }
-    /// Learning-enabled variant with explicit plasticity constants.
-    pub fn learning(dt: f32, bg_mu: f32, bg_sigma: f32, cfg: &Config) -> Self {
-        BrainScalars {
-            dt,
-            syn_scale: cfg.syn_scale,
-            tau_syn: cfg.tau_syn_ms,
-            tau_ou: cfg.tau_ou_ms,
-            bg_mu,
-            bg_sigma,
-            plastic: true,
-            tau_pre: cfg.tau_pre_ms,
-            tau_post: cfg.tau_post_ms,
-            tau_elig: cfg.tau_elig_ms,
-            a_plus: cfg.stdp_a_plus,
-            a_minus: cfg.stdp_a_minus,
-            lr: cfg.stdp_lr,
-            w_max: cfg.w_max,
-        }
-    }
 }
 
 fn default_param_table() -> Vec<[f32; 4]> {
@@ -226,6 +207,9 @@ pub fn build_connectivity(
     Connectivity { offsets, pre_index, weight }
 }
 
+// Several buffer handles are only touched at construction (to build the bind
+// group) but must stay owned so the GPU buffers outlive the brain.
+#[allow(dead_code)]
 pub struct Brain {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -557,10 +541,6 @@ impl Brain {
         self.read_u32(&self.spike_buf)
     }
 
-    pub fn synapses(&self) -> u32 {
-        self.synapses
-    }
-
     /// Set the global reward (neuromodulator) applied to weight updates.
     pub fn set_reward(&self, reward: f32) {
         self.queue.write_buffer(&self.params_buf, REWARD_OFFSET, &reward.to_le_bytes());
@@ -630,11 +610,6 @@ impl Brain {
         drop(data);
         staging.unmap();
         out
-    }
-
-    /// Whether plasticity is enabled for this brain.
-    pub fn is_plastic(&self) -> bool {
-        self.plastic
     }
 
     fn read_f32(&self, buf: &wgpu::Buffer, count: usize) -> Vec<f32> {
