@@ -27,8 +27,9 @@ struct Params {
     reward: f32,
     w_max: f32,
     plastic: u32,
-    _p1: u32,
-    _p2: u32,
+    // short-term synaptic depression (excitatory); std_u = 0 → off, bit-exact
+    std_u: f32,
+    std_tau_rec: f32,
     _p3: u32,
 }
 
@@ -52,6 +53,10 @@ pub struct BrainScalars {
     pub a_minus: f32,
     pub lr: f32,
     pub w_max: f32,
+    // short-term synaptic depression on excitatory synapses (Tsodyks–Markram):
+    // fraction of transmitter used per spike (0 = off) and its recovery time.
+    pub std_u: f32,
+    pub std_tau_rec: f32,
 }
 
 impl BrainScalars {
@@ -71,6 +76,8 @@ impl BrainScalars {
             a_minus: cfg.stdp_a_minus,
             lr: cfg.stdp_lr,
             w_max: cfg.w_max,
+            std_u: 0.0,
+            std_tau_rec: 200.0,
         }
     }
     pub fn quiet(dt: f32) -> Self {
@@ -89,6 +96,8 @@ impl BrainScalars {
             a_minus: 1.0,
             lr: 0.01,
             w_max: 4.0,
+            std_u: 0.0,
+            std_tau_rec: 200.0,
         }
     }
 }
@@ -113,6 +122,30 @@ impl Connectivity {
     }
     pub fn synapses(&self) -> usize {
         *self.offsets.last().unwrap() as usize
+    }
+
+    /// Build CSC-by-post connectivity from a flat `(post, pre, weight)` edge
+    /// list. Lets sub-circuits (a memory attractor, a sensory map, a motor bank)
+    /// be generated independently at their own neuron offsets and then composed
+    /// into one brain. Edge order within a post is preserved (stable sort).
+    #[allow(dead_code)] // composed brains are built from edge lists; not every mode uses it
+    pub fn from_edges(n: usize, mut edges: Vec<(u32, u32, f32)>) -> Self {
+        edges.sort_by_key(|e| e.0);
+        let mut offsets = vec![0u32; n + 1];
+        for &(post, _, _) in &edges {
+            assert!((post as usize) < n, "edge post {post} out of range (n={n})");
+            offsets[post as usize + 1] += 1;
+        }
+        for i in 0..n {
+            offsets[i + 1] += offsets[i];
+        }
+        let pre_index: Vec<u32> = edges.iter().map(|e| e.1).collect();
+        let weight: Vec<f32> = edges.iter().map(|e| e.2).collect();
+        if pre_index.is_empty() {
+            // GPU buffers can't be zero-sized; keep the same dummy as `empty`.
+            return Connectivity { offsets, pre_index: vec![0u32], weight: vec![0.0f32] };
+        }
+        Connectivity { offsets, pre_index, weight }
     }
 }
 
@@ -233,6 +266,7 @@ pub struct Brain {
     post_trace_buf: wgpu::Buffer,
     elig_buf: wgpu::Buffer,
     plastic_mask_buf: wgpu::Buffer,
+    syn_res_buf: wgpu::Buffer,
 
     synapses: u32,
     plastic: bool,
@@ -311,10 +345,14 @@ impl Brain {
             reward: 0.0,
             w_max: sc.w_max,
             plastic: sc.plastic as u32,
-            _p1: 0,
-            _p2: 0,
+            std_u: sc.std_u,
+            std_tau_rec: sc.std_tau_rec,
             _p3: 0,
         };
+        assert!(
+            sc.std_u == 0.0 || (sc.std_u > 0.0 && sc.std_u < 1.0 && sc.std_tau_rec >= sc.dt),
+            "short-term depression needs 0 < std_u < 1 and std_tau_rec >= dt"
+        );
 
         let mk = |label: &str, contents: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -357,6 +395,7 @@ impl Brain {
             None => vec![1.0f32; e],
         };
         let plastic_mask_buf = mk("plastic_mask", bytemuck::cast_slice(&mask_vec));
+        let syn_res_buf = mk("syn_res", bytemuck::cast_slice(&vec![1.0f32; nn]));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("brain.wgsl"),
@@ -365,7 +404,7 @@ impl Brain {
 
         // weight (13) is now read_write (plasticity writes it).
         let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12 | 17);
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..18u32)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..19u32)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -410,6 +449,7 @@ impl Brain {
             &post_trace_buf,
             &elig_buf,
             &plastic_mask_buf,
+            &syn_res_buf,
         ];
         let bg_entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
@@ -468,6 +508,7 @@ impl Brain {
             post_trace_buf,
             elig_buf,
             plastic_mask_buf,
+            syn_res_buf,
             synapses: e as u32,
             plastic: sc.plastic,
             bind_group,
@@ -659,6 +700,7 @@ impl Brain {
             pre_trace: self.read_f32(&self.pre_trace_buf, n),
             post_trace: self.read_f32(&self.post_trace_buf, n),
             elig: self.read_f32(&self.elig_buf, e),
+            syn_res: self.read_f32(&self.syn_res_buf, n),
         }
     }
 
@@ -675,6 +717,7 @@ impl Brain {
         q.write_buffer(&self.pre_trace_buf, 0, bytemuck::cast_slice(&s.pre_trace));
         q.write_buffer(&self.post_trace_buf, 0, bytemuck::cast_slice(&s.post_trace));
         q.write_buffer(&self.elig_buf, 0, bytemuck::cast_slice(&s.elig));
+        q.write_buffer(&self.syn_res_buf, 0, bytemuck::cast_slice(&s.syn_res));
     }
 }
 
@@ -690,4 +733,5 @@ pub struct BrainState {
     pub pre_trace: Vec<f32>,
     pub post_trace: Vec<f32>,
     pub elig: Vec<f32>,
+    pub syn_res: Vec<f32>, // short-term-depression resources (all 1.0 when STD is off)
 }

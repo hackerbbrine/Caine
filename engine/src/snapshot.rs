@@ -6,7 +6,9 @@ use crate::brain::{BrainScalars, BrainState, Connectivity};
 use std::io::{self, Read, Write};
 
 const MAGIC: u32 = 0x5053_4e43; // "CNSP"
-const VERSION: u32 = 1;
+// v2 adds short-term depression (std_u, std_tau_rec + per-neuron resources).
+// v1 files still load: STD off, resources full — exactly how they ran.
+const VERSION: u32 = 2;
 
 /// Everything needed to reconstruct a running brain.
 pub struct Snapshot {
@@ -70,6 +72,8 @@ pub fn save(
         wf32(&mut w, v)?;
     }
     wu32(&mut w, sc.plastic as u32)?;
+    wf32(&mut w, sc.std_u)?;
+    wf32(&mut w, sc.std_tau_rec)?;
 
     wslice(&mut w, type_id)?;
     wslice(&mut w, positions)?;
@@ -85,6 +89,7 @@ pub fn save(
     wslice(&mut w, &state.pre_trace)?;
     wslice(&mut w, &state.post_trace)?;
     wslice(&mut w, &state.elig)?;
+    wslice(&mut w, &state.syn_res)?;
     w.flush()?;
     Ok(())
 }
@@ -134,10 +139,10 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot magic"));
     }
     let ver = c.u32();
-    if ver != VERSION {
+    if ver == 0 || ver > VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("snapshot version {ver}, expected {VERSION}"),
+            format!("snapshot version {ver}, this engine reads 1..={VERSION}"),
         ));
     }
     let n = c.u32();
@@ -158,9 +163,11 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
     let lr = c.f32();
     let w_max = c.f32();
     let plastic = c.u32() != 0;
+    let (std_u, std_tau_rec) = if ver >= 2 { (c.f32(), c.f32()) } else { (0.0, 200.0) };
     let scalars = BrainScalars {
         dt, syn_scale, tau_syn, tau_ou, bg_mu, bg_sigma,
         plastic, tau_pre, tau_post, tau_elig, a_plus, a_minus, lr, w_max,
+        std_u, std_tau_rec,
     };
 
     let nn = n as usize;
@@ -179,15 +186,86 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
     let pre_trace = c.vec_f32(nn);
     let post_trace = c.vec_f32(nn);
     let elig = c.vec_f32(ee);
+    let syn_res = if ver >= 2 { c.vec_f32(nn) } else { vec![1.0f32; nn] };
 
-    let state =
-        BrainState { v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig };
+    let state = BrainState {
+        v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig, syn_res,
+    };
     Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample() -> (u32, BrainScalars, Vec<u32>, Vec<[f32; 3]>, Connectivity, BrainState) {
+        let n = 4u32;
+        let mut sc = BrainScalars::quiet(1.0);
+        sc.std_u = 0.3;
+        sc.std_tau_rec = 250.0;
+        let type_id = vec![0u32, 1, 0, 1];
+        let positions = vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0], [9.0, 10.0, 11.0]];
+        let conn = Connectivity {
+            offsets: vec![0, 1, 2, 3, 3],
+            pre_index: vec![0, 1, 2],
+            weight: vec![0.5, -1.5, 2.25],
+        };
+        let state = BrainState {
+            v: vec![-65.0, -64.0, -63.0, -62.0],
+            u: vec![-13.0, -12.5, -12.0, -11.5],
+            i_syn: vec![0.1, 0.2, 0.3, 0.4],
+            i_bg: vec![1.0, 1.1, 1.2, 1.3],
+            rng_state: vec![7, 8, 9, 10],
+            spike: vec![0, 1, 0, 1],
+            weight: vec![0.5, -1.5, 2.25],
+            pre_trace: vec![0.01, 0.02, 0.03, 0.04],
+            post_trace: vec![0.05, 0.06, 0.07, 0.08],
+            elig: vec![0.9, -0.8, 0.7],
+            syn_res: vec![1.0, 0.7, 0.45, 1.0],
+        };
+        (n, sc, type_id, positions, conn, state)
+    }
+
+    #[test]
+    fn short_term_depression_state_round_trips() {
+        let (n, sc, type_id, positions, conn, state) = sample();
+        let path = std::env::temp_dir().join("caine_snap_std.bin");
+        let path = path.to_string_lossy().to_string();
+        save(&path, n, 1, &sc, &type_id, &positions, &conn, &state).unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.scalars.std_u, 0.3);
+        assert_eq!(s.scalars.std_tau_rec, 250.0);
+        assert_eq!(s.state.syn_res, state.syn_res);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn version_1_snapshots_still_load() {
+        // Rewrite a v2 file into the exact v1 layout (no STD fields, no
+        // resources) — what every brain saved before STD existed looks like.
+        let (n, sc, type_id, positions, conn, state) = sample();
+        let path = std::env::temp_dir().join("caine_snap_v1.bin");
+        let path = path.to_string_lossy().to_string();
+        save(&path, n, 9, &sc, &type_id, &positions, &conn, &state).unwrap();
+        let v2 = std::fs::read(&path).unwrap();
+        let header = 4 + 4 + 4 + 4 + 8; // magic, version, n, e, seed
+        let std_at = header + 13 * 4 + 4; // 13 f32 scalars + plastic flag
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&v2[..4]);
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&v2[8..std_at]);
+        v1.extend_from_slice(&v2[std_at + 8..v2.len() - n as usize * 4]);
+        std::fs::write(&path, &v1).unwrap();
+
+        let s = load(&path).unwrap();
+        assert_eq!(s.seed, 9);
+        assert_eq!(s.scalars.std_u, 0.0, "v1 brains ran without STD");
+        assert!(s.state.syn_res.iter().all(|&x| x == 1.0), "v1 resources load full");
+        assert_eq!(s.state.weight, state.weight);
+        assert_eq!(s.state.elig, state.elig);
+        assert_eq!(s.state.v, state.v);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn round_trip_is_exact() {
@@ -211,6 +289,7 @@ mod tests {
             pre_trace: vec![0.01, 0.02, 0.03, 0.04],
             post_trace: vec![0.05, 0.06, 0.07, 0.08],
             elig: vec![0.9, -0.8, 0.7],
+            syn_res: vec![1.0; 4],
         };
 
         let path = std::env::temp_dir().join("caine_snap_unittest.bin");

@@ -10,6 +10,7 @@ mod bridge;
 mod config;
 mod critic;
 mod gpu;
+mod memory;
 mod motor;
 mod rng;
 mod sensory;
@@ -43,6 +44,7 @@ struct Args {
     reflextest: bool,
     teachtest: bool,
     embody: bool,
+    memtest: bool,
     bench: bool,
     seed_override: Option<u64>,
     help: bool,
@@ -74,6 +76,7 @@ fn print_usage() {
            --reflextest   full stack: a sense cue learns to trigger a control\n  \
            --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
+           --memtest      working memory: a recurrent attractor holds a thought\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -105,6 +108,7 @@ fn parse_args() -> Args {
         reflextest: false,
         teachtest: false,
         embody: false,
+        memtest: false,
         bench: false,
         seed_override: None,
         help: false,
@@ -123,6 +127,7 @@ fn parse_args() -> Args {
             "--reflextest" => a.reflextest = true,
             "--teachtest" => a.teachtest = true,
             "--embody" => a.embody = true,
+            "--memtest" => a.memtest = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
@@ -553,6 +558,7 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
         a_minus: 0.0, // Hebbian (non-negative) eligibility; reward's sign alone
         lr: 0.03,     //   decides potentiation vs depression (avoids sign flips)
         w_max: 4.0,
+        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x1EA2);
 
@@ -811,6 +817,7 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x5EE);
 
@@ -965,6 +972,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x7EAC);
 
@@ -1168,6 +1176,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
+        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
     };
     let brain_seed = cfg.seed ^ 0xE_B0D;
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, brain_seed);
@@ -1667,6 +1676,223 @@ fn argmax_u32(v: &[u32]) -> usize {
     best
 }
 
+/// Outcome of one working-memory trial (see `wm_trial`).
+struct WmResult {
+    baseline_hz: f32, // mean memory rate before anything is written (must stay ~0)
+    persist: f32,     // share of held activity in the written slot, long after input
+    rate_a: f32,      // that slot's firing rate while holding (Hz)
+    update: f32,      // share in the newly-written slot after a rewrite
+    rate_b: f32,
+    moved: bool, // the bump really moved (new slot > old slot)
+}
+
+impl WmResult {
+    fn pass(&self) -> bool {
+        // alive, but not pathologically pinned to firing every step
+        let sane = |hz: f32| (5.0..=250.0).contains(&hz);
+        self.baseline_hz < 2.0
+            && self.persist >= 0.8
+            && sane(self.rate_a)
+            && self.update >= 0.8
+            && sane(self.rate_b)
+            && self.moved
+    }
+}
+
+/// One working-memory trial on the GPU. First stay silent and confirm nothing
+/// ignites on its own (no hallucinated memory); then write slot A, wait out the
+/// transient, and measure the hold; then write slot B and measure again. Holds
+/// are measured only AFTER a grace period of zero input, so a decaying echo of
+/// the write can't masquerade as memory.
+/// Brain-level settings a working-memory bank runs under.
+#[derive(Clone, Copy, Debug)]
+struct WmBrain {
+    tau_syn: f32,     // synaptic current decay (ms)
+    bg_sigma: f32,    // background noise: desynchronizes each slot into a population
+    std_u: f32,       // short-term depression: fraction of transmitter used per spike
+    std_tau_rec: f32, // ... and its recovery time (ms)
+}
+
+fn wm_trial(gpu: &Gpu, seed: u64, p: &memory::WmParams, wb: &WmBrain, verbose: bool) -> WmResult {
+    let n = p.n();
+    let conn = brain::Connectivity::from_edges(n, memory::edges(p, 0));
+    let type_id = memory::type_ids(p);
+    let sc = brain::BrainScalars {
+        dt: 1.0,
+        syn_scale: 1.0,
+        tau_syn: wb.tau_syn,
+        tau_ou: 5.0,
+        bg_mu: 0.0,
+        bg_sigma: wb.bg_sigma,
+        plastic: false,
+        tau_pre: 20.0,
+        tau_post: 20.0,
+        tau_elig: 200.0,
+        a_plus: 1.0,
+        a_minus: 0.0,
+        lr: 0.0,
+        w_max: 4.0,
+        // depression makes recurrent drive saturate with rate, so the attractor
+        // holds at a sane rate instead of running away to firing every step
+        std_u: wb.std_u,
+        std_tau_rec: wb.std_tau_rec,
+    };
+    let brain = Brain::new(&gpu.device, &gpu.queue, n as u32, &type_id, &conn, sc, seed);
+    let mut i_ext = vec![0.0f32; n];
+    let mut phase = |write: Option<usize>, ms: u32| -> (Vec<u32>, u32) {
+        memory::write_input(p, 0, write, &mut i_ext);
+        brain.set_i_ext(&i_ext);
+        brain.reset_counts();
+        brain.step_network(ms);
+        let c = brain.read_spike_counts();
+        let slots: Vec<u32> =
+            (0..p.slots).map(|s| c[p.slot_range(0, s)].iter().sum::<u32>()).collect();
+        let inh = c[p.inh_range(0)].iter().sum::<u32>();
+        (slots, inh)
+    };
+    let show = |label: &str, slots: &[u32], inh: u32| {
+        if verbose {
+            let bars = slots.iter().map(|s| format!("{s:>4}")).collect::<Vec<_>>().join(" ");
+            println!("  {label:<28} slots [{bars} ]  inh {inh:>4}");
+        }
+    };
+    let share = |slots: &[u32], s: usize| -> f32 {
+        let t: u32 = slots.iter().sum();
+        if t == 0 {
+            0.0
+        } else {
+            slots[s] as f32 / t as f32
+        }
+    };
+    let hz = |spikes: u32, neurons: usize, ms: u32| -> f32 {
+        spikes as f32 / neurons as f32 / (ms as f32 / 1000.0)
+    };
+
+    const WRITE_MS: u32 = 150;
+    const GRACE_MS: u32 = 150;
+    const HOLD_MS: u32 = 300;
+    let (a, b) = (1usize, p.slots - 2);
+
+    // A full second of silence: spontaneous ignition is a per-second hazard,
+    // and a working memory that "imagines" a target every few seconds is broken.
+    const BLANK_MS: u32 = 1000;
+    phase(None, 100); // settle
+    let (blank, blank_inh) = phase(None, BLANK_MS);
+    show("blank, 1 s (never written)", &blank, blank_inh);
+    let baseline_hz = hz(blank.iter().sum::<u32>(), p.n_mem(), BLANK_MS);
+
+    let (w1, w1i) = phase(Some(a), WRITE_MS);
+    show(&format!("write slot {a}"), &w1, w1i);
+    phase(None, GRACE_MS);
+    let (h1, h1i) = phase(None, HOLD_MS);
+    show(&format!("hold ({GRACE_MS}ms+ after input)"), &h1, h1i);
+
+    let (w2, w2i) = phase(Some(b), WRITE_MS);
+    show(&format!("write slot {b}"), &w2, w2i);
+    phase(None, GRACE_MS);
+    let (h2, h2i) = phase(None, HOLD_MS);
+    show(&format!("hold ({GRACE_MS}ms+ after input)"), &h2, h2i);
+
+    WmResult {
+        baseline_hz,
+        persist: share(&h1, a),
+        rate_a: hz(h1[a], p.per_slot, HOLD_MS),
+        update: share(&h2, b),
+        rate_b: hz(h2[b], p.per_slot, HOLD_MS),
+        moved: h2[b] > h2[a],
+    }
+}
+
+/// The tuned working-memory operating point: bank shape + strengths, plus the
+/// brain-level settings (synaptic τ, noise, short-term depression) it runs with.
+///
+/// Found by grid search (≈2,300 configurations, each scored over several seeds
+/// with the full protocol). What the search taught:
+///  * Linear synapses can't do it: an assembly is either off or runs away to
+///    firing every 1 ms step. Short-term depression (U=0.3, 300 ms) makes the
+///    recurrent drive saturate, so the held state sits at a sane rate.
+///  * Fast synapses with big weights synchronize a slot into bursts that drain
+///    it together. Slow (NMDA-like, 120 ms) synapses with small weights turn the
+///    recurrence into a smooth drive and make a lone noise spike ~1/30 of it.
+///  * The pool is tuned so ONE held slot drives it near threshold (free for the
+///    winner) but TWO push it over — so a new write evicts the old memory
+///    without any special gating signal.
+///  * A resting bias (−3) stops noise igniting a slot on its own; w_rec 2.0 is
+///    the centre of the plateau where both holding and rewriting are reliable.
+fn wm_default() -> (memory::WmParams, WmBrain) {
+    let p = memory::WmParams {
+        slots: 6,
+        per_slot: 20,
+        inh: 12,
+        w_rec: 2.0,
+        w_inh: 0.5,
+        w_me: 0.1,
+        i_write: 15.0,
+        i_gate: 0.0, // the thresholded pool alone handles clear-and-load
+        i_rest: -3.0,
+    };
+    let wb = WmBrain { tau_syn: 120.0, bg_sigma: 1.0, std_u: 0.3, std_tau_rec: 300.0 };
+    (p, wb)
+}
+
+/// Working memory: a recurrent winner-take-all attractor that HOLDS STATE (see
+/// `memory.rs`). The first thing in Caine that is not a reflex: write a slot,
+/// remove ALL input, and it keeps firing — a thought outliving its stimulus.
+/// Write another slot and the memory updates. Checked across seeds, with a
+/// no-hallucination control and holds measured well after the input is gone.
+fn memtest(gpu: &Gpu, cfg: &Config) {
+    println!("\n=== working memory: a recurrent attractor holds a thought ===");
+    let (p, wb) = wm_default();
+    println!(
+        "brain       : {} slots x {} exc + {} inh = {} neurons  (recurrent winner-take-all attractor)",
+        p.slots, p.per_slot, p.inh, p.n()
+    );
+    println!(
+        "synapses    : slow (tau {} ms) with short-term depression U={} recovery {} ms",
+        wb.tau_syn, wb.std_u, wb.std_tau_rec
+    );
+    let r = wm_trial(gpu, cfg.seed ^ 0x6E_6007, &p, &wb, true);
+    println!(
+        "\nno false memory : unwritten bank fires {:.1} Hz (silent = nothing imagined)",
+        r.baseline_hz
+    );
+    println!(
+        "persistence     : written slot holds {:.0}% of activity at {:.0} Hz, 150 ms+ after ALL input stopped",
+        r.persist * 100.0, r.rate_a
+    );
+    println!(
+        "update          : rewrite moves the bump -> new slot holds {:.0}% at {:.0} Hz (moved: {})",
+        r.update * 100.0, r.rate_b, r.moved
+    );
+
+    // Robustness: the same protocol on fresh noise across many seeds.
+    let seeds = 10u64;
+    let mut passed = 0usize;
+    for k in 0..seeds {
+        let s = cfg.seed ^ (k + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let t = wm_trial(gpu, s, &p, &wb, false);
+        if t.pass() {
+            passed += 1;
+        } else {
+            println!(
+                "  seed {k}: FAIL  blank {:.1} Hz  persist {:.0}% @ {:.0} Hz  update {:.0}% @ {:.0} Hz  moved {}",
+                t.baseline_hz, t.persist * 100.0, t.rate_a, t.update * 100.0, t.rate_b, t.moved
+            );
+        }
+    }
+    println!("robustness      : {passed}/{seeds} seeds pass the full write/hold/rewrite protocol");
+
+    let pass = r.pass() && passed as u64 >= seeds - 1;
+    println!(
+        "verdict: {}",
+        if pass {
+            "PASS — activity outlasts its stimulus, nothing is imagined, and the memory can be rewritten"
+        } else {
+            "CHECK — see the per-seed failures above"
+        }
+    );
+}
+
 fn main() {
     let args = parse_args();
     if args.help {
@@ -1727,6 +1953,10 @@ fn main() {
     }
     if args.embody {
         embody(&gpu, &cfg, args.headless, args.save.as_deref(), args.load.as_deref());
+        return;
+    }
+    if args.memtest {
+        memtest(&gpu, &cfg);
         return;
     }
     if args.bench {

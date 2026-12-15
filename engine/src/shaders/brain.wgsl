@@ -24,8 +24,9 @@ struct Params {
     reward: f32,    // global neuromodulator this step (0 = no weight change)
     w_max: f32,     // excitatory weight ceiling
     plastic: u32,   // 1 = plasticity kernels active
-    _p1: u32,
-    _p2: u32,
+    // ── short-term synaptic depression (Tsodyks–Markram), excitatory only ──
+    std_u: f32,       // fraction of resources used per spike (0 = STD off)
+    std_tau_rec: f32, // resource recovery time constant (ms)
     _p3: u32,
 };
 
@@ -49,6 +50,10 @@ struct Params {
 // Per-synapse plasticity gate: 1 = this synapse may learn, 0 = frozen. Lets a
 // brain have a fixed projection (e.g. retina→hidden) feeding a learned readout.
 @group(0) @binding(17) var<storage, read> plastic_mask: array<f32>;
+// Per-neuron available synaptic resources x ∈ (0,1] (short-term depression). A
+// spike transmits weight·x, then uses up a fraction std_u of x, which recovers
+// with std_tau_rec. Stays exactly 1.0 when std_u = 0, so STD-off is bit-exact.
+@group(0) @binding(18) var<storage, read_write> syn_res: array<f32>;
 
 // ── PRNG (xorshift32 + Box–Muller) ──────────────────────────────────────────
 fn xorshift32(s: u32) -> u32 {
@@ -91,8 +96,11 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let end = post_offsets[i + 1u];
     var acc = 0.0;
     for (var s = start; s < end; s = s + 1u) {
-        if (spike[pre_index[s]] == 1u) {
-            acc += weight[s];
+        let pre = pre_index[s];
+        if (spike[pre] == 1u) {
+            // syn_res[pre] is the presynaptic resource BEFORE this spike's
+            // depletion (integrate depletes it at the start of the next phase).
+            acc += weight[s] * syn_res[pre];
         }
     }
     let decay = exp(-P.dt / P.tau_syn);
@@ -104,6 +112,20 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= P.n) { return; }
+
+    // Short-term depression on excitatory synapses: the spike from the previous
+    // step (still in spike[i]; gather has already transmitted it) uses up a
+    // fraction of this neuron's transmitter resources, which then recover. This
+    // makes recurrent excitation saturate with rate — what lets an attractor
+    // hold at a sane rate instead of running away to firing every step.
+    if (P.std_u > 0.0 && type_id[i] == 0u) {
+        var x = syn_res[i];
+        if (spike[i] == 1u) {
+            x = x * (1.0 - P.std_u);
+        }
+        x = x + (1.0 - x) * (P.dt / P.std_tau_rec);
+        syn_res[i] = x;
+    }
 
     let p = param_table[type_id[i]];
     let a = p.x; let b = p.y; let c = p.z; let d = p.w;

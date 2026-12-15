@@ -14,13 +14,16 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Motor output: 6 discrete controls decoded from per-control neuron groups | `motor.rs` | `--motortest` |
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
 | Per-synapse plasticity mask: freeze a projection, learn only a readout (enables layered brains) | `shaders/brain.wgsl`, `brain.rs` (`Brain::new_masked`) | `--snaptest`/`--teachtest` (mask=all-1 ⇒ unchanged) |
+| **Working memory**: a recurrent attractor that holds a thought after its input is gone, and can be rewritten | `memory.rs`, `main.rs` memtest | `--memtest` (30/30 seeded trials) |
+| Short-term synaptic depression (Tsodyks–Markram, excitatory, opt-in via `std_u`) | `shaders/brain.wgsl`, `brain.rs` | `--memtest`; off ⇒ every other mode bit-exact |
+| Composable circuits: build sub-circuits as edge lists at any offset, merge into one brain | `brain.rs` (`Connectivity::from_edges`), `memory.rs` | `cargo test` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
 | Embodied teaching: the deep-RL tutor trains Caine to orient toward (and track) a target anywhere it sees, via two-axis gaze | `world.rs`, `main.rs` embody | `--embody` |
-| Persistence: save/resume the whole brain bit-for-bit | `snapshot.rs`, `brain.rs` | `--snaptest` |
+| Persistence: save/resume the whole brain bit-for-bit (snapshot v2; v1 files still load) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
 | Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world | `cargo test` (21 passing) |
+| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world/memory | `cargo test` (26 passing) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -29,12 +32,16 @@ at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
 
 | neurons | synapses | bio-ms / wall-s | ×realtime | build |
 |--------:|---------:|----------------:|----------:|------:|
-| 100k | 7.9M | 1624 | 1.62× | 0.25 s |
-| 200k | 15.8M | 807 | 0.81× | 0.49 s |
-| 400k | 31.7M | 408 | 0.41× | 1.0 s |
-| 800k | 63.3M | 187 | 0.19× | 2.1 s |
+| 100k | 7.9M | 1847 | 1.85× | 0.22 s |
+| 200k | 15.8M | 942 | 0.94× | 0.46 s |
+| 400k | 31.7M | 449 | 0.45× | 0.98 s |
+| 800k | 63.3M | 199 | 0.20× | 2.1 s |
 
-Realtime crossover ≈150k neurons. The per-step cost is the O(E) synaptic gather;
+(Re-measured 2026-12-14 after adding short-term depression to the gather
+kernel: no regression — equal or slightly faster than before, within run-to-run
+variance.)
+
+Realtime crossover ≈180k neurons. The per-step cost is the O(E) synaptic gather;
 pushing past ~200k to realtime needs spike-driven scatter, which WGSL blocks today
 (no f32 atomics) — a future research item, not a quick win.
 
@@ -144,6 +151,59 @@ a policy offline and offload the critic to the spare 3080; richer multi-object
 worlds (multiple targets, a distractor to ignore); scaling the embodied tutor
 loop to the full 100k reservoir brain.
 
+## Working memory: Caine can hold a thought (`--memtest`, 2026-12-14)
+
+Everything above is, behaviorally, a **reflex**: input in, motor out, recomputed
+every frame — take the picture away and nothing is left. A mind holds state.
+`memory.rs` is Caine's first circuit that does: a bank of 6 *slots* (20
+excitatory neurons each, all-to-all within a slot) competing through a shared
+inhibitory pool (12 FS neurons).
+
+`--memtest` runs a strict protocol on the GPU and checks it across 10 seeds:
+
+1. **No false memory** — a full second of silence with background noise on: no
+   slot may ignite on its own. Measured: **0.0 Hz**.
+2. **Persistence** — drive slot 1 for 150 ms, remove *all* input, wait 150 ms
+   for any echo to die, then measure 300 ms: slot 1 still fires alone, **100% of
+   activity at ~60 Hz**, with zero input.
+3. **Rewrite** — drive slot 4: slot 1 is evicted and slot 4 now holds, **100%**.
+
+**PASS 30/30** seeded trials (3 base seeds × 10). It took four real problems to
+get there, and each fix is a genuine piece of neuroscience, not a fudge:
+
+- **Linear synapses can't hold a memory.** An assembly with unbounded synaptic
+  summation is either silent or runs away to firing on every 1 ms step (we saw
+  1000 Hz "memories" that could never be overwritten). Fix: **short-term
+  synaptic depression** in the engine — each excitatory neuron has a finite
+  transmitter pool (U=0.3, 300 ms recovery) — so recurrent drive saturates and
+  the held state settles at a sane rate. Opt-in (`std_u`); off is bit-exact.
+- **Fast synapses synchronize the slot.** With 5–40 ms synapses and big weights,
+  every spike is a sharp kick, the slot locks into synchronized volleys, and a
+  volley drains the whole slot at once. Fix: **slow, NMDA-like synapses**
+  (120 ms) with small weights — the recurrence becomes a smooth drive, the way
+  cortex is thought to hold working memory.
+- **Competition must be free for the winner.** The pool is tuned so one held
+  slot drives it to just *below* threshold, but two push it over — so a new
+  write automatically evicts the old memory (no special "clear" signal needed).
+- **Noise imagined things.** Slow synapses integrate stray noise spikes, so a
+  slot could ignite unprompted. Fix: a small **resting hyperpolarization** on
+  memory neurons (−3); the operating point (`w_rec` 2.0) is the centre of a
+  plateau where every neighbouring setting also passes 10/10.
+
+The operating point came from a ~2,300-configuration grid search scored with the
+full protocol; see the comment on `wm_default` in `main.rs`.
+
+## The road from reflex to mind
+
+| Stage | What it means for Caine | Status |
+|---|---|---|
+| Reflex | sees target → turns toward it (orient, track, two-axis gaze) | **done** |
+| **Working memory** | holds a thought after the input is gone; can be rewritten | **done** (`--memtest`) |
+| Object permanence | keeps looking where the target *was* when it's hidden — memory wired into the embodied loop | next |
+| Prediction | anticipates where things will be; surprise when wrong (predictive coding) | planned |
+| Intrinsic drive | explores because it wants to (curiosity from its own surprise), not only for the tutor's reward | planned |
+| Attention / salience | picks the important thing out of clutter | planned (clutter baseline measured) |
+
 ## Unity body (done 2026-12-05)
 
 `unity/` is a real compiling Unity 6 (6000.0.64f1) Built-in-RP project, assembled
@@ -157,6 +217,10 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 ## Not done yet
 
+- **Object permanence**: wire the working-memory bank into the embodied brain
+  (retina → memory slots → gaze), so Caine keeps orienting to a target through
+  an occlusion. Needs per-neuron synaptic time constants (memory neurons slow,
+  sensorimotor neurons fast) — today `tau_syn` is brain-wide.
 - A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
   black). Everything up to the bridge is verified headless.
 - Teaching the *full-scale* config brain (100k, random E/I) an in-world task:
@@ -171,13 +235,14 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 ```
 cd engine
-cargo test --release                        # 21 CPU unit tests (no GPU)
+cargo test --release                        # 26 CPU unit tests (no GPU)
 cargo run --release -- --help
 cargo run --release -- --reflextest         # full-stack learning demo
 cargo run --release -- --teachtest          # deep-RL tutor trains the student
 cargo run --release -- --embody             # embodied: Caine learns to orient + track
 cargo run --release -- --embody --save caine_eye.bin   # keep the taught brain
 cargo run --release -- --embody --load caine_eye.bin   # reload it, already competent
+cargo run --release -- --memtest            # working memory: hold a thought, rewrite it
 cargo run --release -- --bench              # realtime envelope
 cargo run --release -- --ticks 300 --save brain.bin
 cargo run --release -- --load brain.bin     # resume
