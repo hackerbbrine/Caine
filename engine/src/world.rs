@@ -34,6 +34,10 @@ pub struct OrientWorld {
     pub centered_steps: u64,
     pub total_steps: u64,
     hold: u32, // consecutive on-target steps (used to respawn)
+    // Optional distractor: a second, dimmer blob of clutter Caine must look past.
+    d_amp: f32, // brightness relative to the true target (0 = no distractor)
+    dx: f32,
+    dy: f32,
 }
 
 impl OrientWorld {
@@ -59,9 +63,43 @@ impl OrientWorld {
             centered_steps: 0,
             total_steps: 0,
             hold: 0,
+            d_amp: 0.0,
+            dx: 0.0,
+            dy: 0.0,
         };
         world.respawn();
         world
+    }
+
+    /// Turn on a distractor: a second blob at `amp` of the true target's
+    /// brightness, placed well away from the target, that Caine must ignore.
+    /// `amp = 0` disables it. Re-placed on every `respawn`.
+    pub fn set_distractor(&mut self, amp: f32) {
+        self.d_amp = amp;
+        self.place_distractor();
+    }
+
+    /// Put the distractor somewhere off-centre and clearly separated from the
+    /// true target, so "look at the target" and "look at the distractor" are
+    /// genuinely different gaze moves.
+    fn place_distractor(&mut self) {
+        if self.d_amp <= 0.0 {
+            return;
+        }
+        for _ in 0..32 {
+            let dx = self.rng.range(-0.9, 0.9);
+            let dy = self.rng.range(-0.9, 0.9);
+            let far_from_target = ((dx - self.tx).powi(2) + (dy - self.ty).powi(2)).sqrt() > 0.6;
+            let off_centre = (dx * dx + dy * dy).sqrt() > 0.35;
+            if far_from_target && off_centre {
+                self.dx = dx;
+                self.dy = dy;
+                return;
+            }
+        }
+        // Fallback: mirror the target to the opposite side.
+        self.dx = -self.tx;
+        self.dy = -self.ty;
     }
 
     /// Put the target clearly to one side — a well-posed orienting problem with
@@ -92,6 +130,7 @@ impl OrientWorld {
             }
         }
         self.hold = 0;
+        self.place_distractor();
     }
 
     /// Current centring error (0 = perfectly centred).
@@ -193,17 +232,27 @@ impl OrientWorld {
     fn render_eye(&self, disparity: f32) -> Vec<f32> {
         let w = self.w as f32;
         let h = self.h as f32;
-        // offset [-1,1] → pixel centre
-        let cx = ((self.tx + disparity + 1.0) * 0.5) * (w - 1.0);
-        let cy = ((1.0 - self.ty) * 0.5) * (h - 1.0); // +ty up → smaller row
         let s2 = 2.0 * self.spot_sigma * self.spot_sigma;
-        let mut img = vec![0.0f32; self.w * self.h];
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                img[y * self.w + x] = (-(dx * dx + dy * dy) / s2).exp();
+        // offset [-1,1] → pixel centre
+        let blob = |ox: f32, oy: f32, amp: f32, img: &mut [f32]| {
+            let cx = ((ox + disparity + 1.0) * 0.5) * (w - 1.0);
+            let cy = ((1.0 - oy) * 0.5) * (h - 1.0); // +oy up → smaller row
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    img[y * self.w + x] += amp * (-(dx * dx + dy * dy) / s2).exp();
+                }
             }
+        };
+        let mut img = vec![0.0f32; self.w * self.h];
+        blob(self.tx, self.ty, 1.0, &mut img);
+        if self.d_amp > 0.0 {
+            blob(self.dx, self.dy, self.d_amp, &mut img);
+        }
+        // Clutter adds, but retinal brightness still saturates at 1.
+        for v in img.iter_mut() {
+            *v = v.min(1.0);
         }
         img
     }
@@ -248,6 +297,26 @@ mod tests {
         w.tx = 0.0;
         w.ty = 0.0;
         assert_eq!(w.ideal_action(), A_NONE);
+    }
+
+    #[test]
+    fn distractor_is_placed_away_from_target() {
+        let mut w = OrientWorld::new(13, 9, 5);
+        w.set_distractor(0.5);
+        let sep = ((w.dx - w.tx).powi(2) + (w.dy - w.ty).powi(2)).sqrt();
+        assert!(sep > 0.5, "distractor should be clearly separated, sep {sep}");
+        // Rendering with a distractor must brighten some pixel away from the
+        // target blob (there really is clutter in the image).
+        let (eye, _) = w.render();
+        let total: f32 = eye.iter().sum();
+        let (clean_eye, _) = {
+            let mut c = OrientWorld::new(13, 9, 5);
+            c.tx = w.tx;
+            c.ty = w.ty;
+            c.render()
+        };
+        let clean_total: f32 = clean_eye.iter().sum();
+        assert!(total > clean_total, "distractor should add brightness");
     }
 
     #[test]

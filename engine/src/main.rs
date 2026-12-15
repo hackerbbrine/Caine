@@ -1485,10 +1485,36 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
     }
     let critic_rate = critic_ok as f32 / critic_tot as f32;
 
+    // Robustness to clutter: the same orient test, but a dimmer distractor blob
+    // also sits in view, and Caine must look past it to the TRUE target
+    // (is_best_combo scores centring the real target only). Training never sees a
+    // distractor, so this is a generalization probe, not part of the pass bar —
+    // it shows how much clutter the two-axis readout tolerates before the
+    // brightness-weighted gaze gets pulled off the target.
+    let eval_robust = |amp: f32, reps: usize, rng: &mut Rng, i_ext: &mut [f32]| -> f32 {
+        let mut ok = 0usize;
+        let mut pw = mk_world(rng.f32().to_bits() as u64 ^ 0xC1_7E);
+        pw.set_distractor(amp);
+        for _ in 0..reps {
+            pw.respawn();
+            let (_, combo) = probe_action(&pw, i_ext);
+            if is_best_combo(&pw, &combo) {
+                ok += 1;
+            }
+        }
+        ok as f32 / reps as f32
+    };
+    let robust_dim = eval_robust(0.35, 200, &mut eval_rng, &mut i_ext);
+    let robust_bright = eval_robust(0.6, 200, &mut eval_rng, &mut i_ext);
+
     let verb = if resumed { "resumed" } else { "after" };
     println!(
         "\n{verb}: orient-accuracy {:.0}%   centering {:.2} -> {:.2}   tracking error {:.2} (was {:.2})",
         after_acc * 100.0, after_s, after_f, after_track, before_track
+    );
+    println!(
+        "clutter: orients to the true target {:.0}% with a dim distractor (0.35x), {:.0}% with a bright one (0.6x)",
+        robust_dim * 100.0, robust_bright * 100.0
     );
     if !resumed {
         println!("critic:  best action points at target {:.0}% of the time", critic_rate * 100.0);

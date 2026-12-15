@@ -20,7 +20,7 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world | `cargo test` (20 passing) |
+| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world | `cargo test` (21 passing) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -114,6 +114,18 @@ not the hidden layer the earlier attempt reached for. The honest negative result
 below still stands: a random fixed hidden layer + Hebbian readout did not help;
 the right move was decomposing the action space.
 
+**Clutter robustness (distractor, 2026-12-14):** the world can now render a
+second, dimmer **distractor** blob (`OrientWorld::set_distractor(amp)`) that
+Caine must look past to the true target. `--embody` reports an honest
+generalization probe (training never sees a distractor): Caine still orients to
+the true target **~58–66%** of the time with a dim distractor (0.35×) but only
+**~55%** with a bright one (0.6×). That degradation is the expected limit of a
+*linear* pixel→gaze readout — it tracks roughly a brightness-weighted centroid,
+so bright clutter pulls the gaze. True salience ("look at the most important
+thing, ignore the rest") needs a nonlinearity in the visual field — lateral
+inhibition among retinal regions, or the frozen-hidden-layer groundwork already
+in the engine — which is the next competence to build.
+
 **Persistence:** `--embody --save <path>` writes the taught brain (~0.3 MB);
 `--embody --load <path>` reloads it and it is immediately competent without
 retraining (orient ~85%, tracking ~0.23) — proving the learned weights persist.
@@ -159,7 +171,7 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 ```
 cd engine
-cargo test --release                        # 13 CPU unit tests (no GPU)
+cargo test --release                        # 21 CPU unit tests (no GPU)
 cargo run --release -- --help
 cargo run --release -- --reflextest         # full-stack learning demo
 cargo run --release -- --teachtest          # deep-RL tutor trains the student
