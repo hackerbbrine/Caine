@@ -12,6 +12,7 @@ mod critic;
 mod gpu;
 mod memory;
 mod motor;
+mod recall;
 mod rng;
 mod sensory;
 mod snapshot;
@@ -45,6 +46,7 @@ struct Args {
     teachtest: bool,
     embody: bool,
     memtest: bool,
+    recall: bool,
     bench: bool,
     seed_override: Option<u64>,
     help: bool,
@@ -77,6 +79,7 @@ fn print_usage() {
            --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --memtest      working memory: a recurrent attractor holds a thought\n  \
+           --recall       memory-guided orienting: Caine looks where a target WAS\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -109,6 +112,7 @@ fn parse_args() -> Args {
         teachtest: false,
         embody: false,
         memtest: false,
+        recall: false,
         bench: false,
         seed_override: None,
         help: false,
@@ -128,6 +132,7 @@ fn parse_args() -> Args {
             "--teachtest" => a.teachtest = true,
             "--embody" => a.embody = true,
             "--memtest" => a.memtest = true,
+            "--recall" => a.recall = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
@@ -209,7 +214,7 @@ fn nettest(gpu: &Gpu, cfg: &Config, n: u32) {
     let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
     let mut rng = Rng::new(cfg.seed ^ 0xEE11);
     let type_id: Vec<u32> =
-        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { brain::T_RS } else { brain::T_FS }).collect();
     let excit = type_id.iter().filter(|&&t| t == 0).count();
 
     let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
@@ -538,9 +543,9 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
     }
     let out_syn_base: Vec<usize> = (0..n_out).map(|o| offsets[out_lo + o] as usize).collect();
     let conn = brain::Connectivity { offsets, pre_index, weight };
-    let mut type_id = vec![0u32; n as usize]; // inputs + outputs excitatory
+    let mut type_id = vec![brain::T_RS; n as usize]; // inputs + outputs excitatory
     for t in type_id[ihx_lo..ihx_lo + 2 * k_inh].iter_mut() {
-        *t = 1; // inhibitory pools
+        *t = brain::T_FS; // inhibitory pools
     }
 
     let sc = brain::BrainScalars {
@@ -558,7 +563,7 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
         a_minus: 0.0, // Hebbian (non-negative) eligibility; reward's sign alone
         lr: 0.03,     //   decides potentiation vs depression (avoids sign flips)
         w_max: 4.0,
-        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
+        std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x1EA2);
 
@@ -710,7 +715,7 @@ fn bench(gpu: &Gpu, cfg: &Config) {
         let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
         let mut rng = Rng::new(cfg.seed ^ 0xEE11);
         let type_id: Vec<u32> =
-            (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+            (0..n).map(|_| if rng.f32() < cfg.ei_ratio { brain::T_RS } else { brain::T_FS }).collect();
         let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
         let build_s = t_build.elapsed().as_secs_f32();
         let brain = Brain::new(
@@ -806,9 +811,9 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
         offsets[post + 1] = pre_index.len() as u32;
     }
     let conn = brain::Connectivity { offsets, pre_index, weight };
-    let mut type_id = vec![0u32; n as usize];
+    let mut type_id = vec![brain::T_RS; n as usize];
     for t in type_id[ihl_lo..ihl_lo + 2 * k_inh].iter_mut() {
-        *t = 1;
+        *t = brain::T_FS;
     }
 
     let sc = brain::BrainScalars {
@@ -817,7 +822,7 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
-        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
+        std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x5EE);
 
@@ -959,10 +964,10 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
         offsets[post + 1] = pre_index.len() as u32;
     }
     let conn = brain::Connectivity { offsets, pre_index, weight };
-    let mut type_id = vec![0u32; n as usize];
+    let mut type_id = vec![brain::T_RS; n as usize];
     for g in 0..K {
         for t in type_id[inh_lo(g)..inh_lo(g) + k_inh].iter_mut() {
-            *t = 1; // inhibitory pools are FS
+            *t = brain::T_FS; // inhibitory pools are FS
         }
     }
 
@@ -972,7 +977,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
-        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
+        std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x7EAC);
 
@@ -1163,10 +1168,10 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         offsets[post + 1] = pre_index.len() as u32;
     }
     let conn = brain::Connectivity { offsets, pre_index, weight };
-    let mut type_id = vec![0u32; n as usize];
+    let mut type_id = vec![brain::T_RS; n as usize];
     for g in 0..K {
         for t in type_id[inh_lo(g)..inh_lo(g) + k_inh].iter_mut() {
-            *t = 1; // inhibitory pools are FS
+            *t = brain::T_FS; // inhibitory pools are FS
         }
     }
 
@@ -1176,7 +1181,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         plastic: true,
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
-        std_u: 0.0, std_tau_rec: 200.0, // no short-term depression
+        std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
     };
     let brain_seed = cfg.seed ^ 0xE_B0D;
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, brain_seed);
@@ -1594,7 +1599,7 @@ fn snaptest(gpu: &Gpu, cfg: &Config) {
     let positions = scatter_positions(n as usize, cfg.volume_radius, cfg.seed);
     let mut rng = Rng::new(cfg.seed ^ 0xEE11);
     let type_id: Vec<u32> =
-        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { brain::T_RS } else { brain::T_FS }).collect();
     let conn = brain::build_connectivity(n as usize, &positions, &type_id, cfg, cfg.seed);
     let mut sc = brain::BrainScalars::from_config(cfg);
     sc.plastic = true;
@@ -1720,7 +1725,8 @@ fn wm_trial(gpu: &Gpu, seed: u64, p: &memory::WmParams, wb: &WmBrain, verbose: b
     let sc = brain::BrainScalars {
         dt: 1.0,
         syn_scale: 1.0,
-        tau_syn: wb.tau_syn,
+        tau_syn: 5.0,               // fast default (no fast cells in this bank)
+        tau_syn_slow: wb.tau_syn,   // the memory cells' slow synapses
         tau_ou: 5.0,
         bg_mu: 0.0,
         bg_sigma: wb.bg_sigma,
@@ -1957,6 +1963,10 @@ fn main() {
     }
     if args.memtest {
         memtest(&gpu, &cfg);
+        return;
+    }
+    if args.recall {
+        recall::experiment(&gpu, cfg.seed);
         return;
     }
     if args.bench {
@@ -2229,7 +2239,7 @@ fn build_fresh(
     let positions = scatter_positions(n, cfg.volume_radius, cfg.seed);
     let mut rng = Rng::new(cfg.seed ^ 0xEE11);
     let type_id: Vec<u32> =
-        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { 0 } else { 1 }).collect();
+        (0..n).map(|_| if rng.f32() < cfg.ei_ratio { brain::T_RS } else { brain::T_FS }).collect();
     println!("building connectivity for {n} neurons...");
     let conn = brain::build_connectivity(n, &positions, &type_id, cfg, cfg.seed);
     println!(

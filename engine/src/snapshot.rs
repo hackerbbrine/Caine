@@ -7,8 +7,10 @@ use std::io::{self, Read, Write};
 
 const MAGIC: u32 = 0x5053_4e43; // "CNSP"
 // v2 adds short-term depression (std_u, std_tau_rec + per-neuron resources).
-// v1 files still load: STD off, resources full — exactly how they ran.
-const VERSION: u32 = 2;
+// v3 adds tau_syn_slow (synaptic decay of memory cells, types 2/3).
+// Older files still load exactly as they ran: they have no memory cells, and v1
+// files have STD off with full resources.
+const VERSION: u32 = 3;
 
 /// Everything needed to reconstruct a running brain.
 pub struct Snapshot {
@@ -74,6 +76,7 @@ pub fn save(
     wu32(&mut w, sc.plastic as u32)?;
     wf32(&mut w, sc.std_u)?;
     wf32(&mut w, sc.std_tau_rec)?;
+    wf32(&mut w, sc.tau_syn_slow)?;
 
     wslice(&mut w, type_id)?;
     wslice(&mut w, positions)?;
@@ -164,8 +167,10 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
     let w_max = c.f32();
     let plastic = c.u32() != 0;
     let (std_u, std_tau_rec) = if ver >= 2 { (c.f32(), c.f32()) } else { (0.0, 200.0) };
+    // pre-v3 brains have no memory cells, so this value never touched them
+    let tau_syn_slow = if ver >= 3 { c.f32() } else { 120.0 };
     let scalars = BrainScalars {
-        dt, syn_scale, tau_syn, tau_ou, bg_mu, bg_sigma,
+        dt, syn_scale, tau_syn, tau_syn_slow, tau_ou, bg_mu, bg_sigma,
         plastic, tau_pre, tau_post, tau_elig, a_plus, a_minus, lr, w_max,
         std_u, std_tau_rec,
     };
@@ -203,6 +208,7 @@ mod tests {
         let mut sc = BrainScalars::quiet(1.0);
         sc.std_u = 0.3;
         sc.std_tau_rec = 250.0;
+        sc.tau_syn_slow = 90.0;
         let type_id = vec![0u32, 1, 0, 1];
         let positions = vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0], [9.0, 10.0, 11.0]];
         let conn = Connectivity {
@@ -235,6 +241,7 @@ mod tests {
         let s = load(&path).unwrap();
         assert_eq!(s.scalars.std_u, 0.3);
         assert_eq!(s.scalars.std_tau_rec, 250.0);
+        assert_eq!(s.scalars.tau_syn_slow, 90.0);
         assert_eq!(s.state.syn_res, state.syn_res);
         let _ = std::fs::remove_file(&path);
     }
@@ -254,7 +261,8 @@ mod tests {
         v1.extend_from_slice(&v2[..4]);
         v1.extend_from_slice(&1u32.to_le_bytes());
         v1.extend_from_slice(&v2[8..std_at]);
-        v1.extend_from_slice(&v2[std_at + 8..v2.len() - n as usize * 4]);
+        // drop std_u, std_tau_rec, tau_syn_slow (v2/v3 fields) and the resources
+        v1.extend_from_slice(&v2[std_at + 12..v2.len() - n as usize * 4]);
         std::fs::write(&path, &v1).unwrap();
 
         let s = load(&path).unwrap();

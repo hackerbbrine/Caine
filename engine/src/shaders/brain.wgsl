@@ -1,6 +1,11 @@
 // Caine brain core — WGSL compute.
 // Phase 1: Izhikevich integration + OU background noise + atomic-free current gather.
 //
+// Neuron types: even = excitatory, odd = inhibitory.
+//   0 RS, 1 FS — the default cells, fast synapses (tau_syn).
+//   2 RS-memory, 3 FS-memory — persistent-activity cells: slow, NMDA-like
+//     synapses (tau_syn_slow); type 2 also has short-term depression (std_u).
+//
 // Per sub-step the host dispatches, in order: noise → gather → integrate.
 //  - gather reads the PREVIOUS step's spike[] (so it sees pre-synaptic spikes),
 //  - integrate writes the NEW spike[]. wgpu inserts the barriers between dispatches.
@@ -13,7 +18,7 @@ struct Params {
     tau_ou: f32,
     bg_mu: f32,
     bg_sigma: f32,
-    _pad: f32,
+    tau_syn_slow: f32, // synaptic decay for memory neurons (types 2/3): NMDA-like
     // ── Phase 4 plasticity (reward-modulated STDP) ──
     tau_pre: f32,   // presynaptic trace decay
     tau_post: f32,  // postsynaptic trace decay
@@ -103,7 +108,9 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
             acc += weight[s] * syn_res[pre];
         }
     }
-    let decay = exp(-P.dt / P.tau_syn);
+    // memory cells integrate slowly; everything else keeps the fast default
+    let tau = select(P.tau_syn, P.tau_syn_slow, type_id[i] >= 2u);
+    let decay = exp(-P.dt / tau);
     i_syn[i] = i_syn[i] * decay + acc;
 }
 
@@ -113,12 +120,12 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= P.n) { return; }
 
-    // Short-term depression on excitatory synapses: the spike from the previous
+    // Short-term depression on memory-cell synapses: the spike from the previous
     // step (still in spike[i]; gather has already transmitted it) uses up a
     // fraction of this neuron's transmitter resources, which then recover. This
     // makes recurrent excitation saturate with rate — what lets an attractor
     // hold at a sane rate instead of running away to firing every step.
-    if (P.std_u > 0.0 && type_id[i] == 0u) {
+    if (P.std_u > 0.0 && type_id[i] == 2u) {
         var x = syn_res[i];
         if (spike[i] == 1u) {
             x = x * (1.0 - P.std_u);
@@ -165,7 +172,7 @@ fn plasticity(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= P.n) { return; }
     if (P.plastic == 0u) { return; }
-    if (type_id[i] != 0u) { return; } // learn only at excitatory→excitatory synapses
+    if ((type_id[i] & 1u) != 0u) { return; } // learn only at excitatory→excitatory synapses
 
     let post_sp = spike[i];
     let post_tr = post_trace[i];
@@ -176,15 +183,19 @@ fn plasticity(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var s = start; s < end; s = s + 1u) {
         let pre = pre_index[s];
-        if (type_id[pre] != 0u) { continue; } // only excitatory synapses learn
+        if ((type_id[pre] & 1u) != 0u) { continue; } // only excitatory synapses learn
 
         var e = elig[s] * decay_e;
         if (post_sp == 1u) { e += P.a_plus * pre_trace[pre]; }
         if (spike[pre] == 1u) { e -= P.a_minus * post_tr; }
         elig[s] = e;
 
-        if (rstep != 0.0 && plastic_mask[s] != 0.0) {
-            weight[s] = clamp(weight[s] + rstep * e, 0.0, P.w_max);
+        // plastic_mask is a per-synapse learning-rate gain: 0 = frozen, 1 = the
+        // global rate, in between = a gentler projection (e.g. from neurons that
+        // fire persistently and so build eligibility much faster).
+        let gain = plastic_mask[s];
+        if (rstep != 0.0 && gain != 0.0) {
+            weight[s] = clamp(weight[s] + rstep * gain * e, 0.0, P.w_max);
         }
     }
 }

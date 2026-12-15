@@ -16,7 +16,7 @@ struct Params {
     tau_ou: f32,
     bg_mu: f32,
     bg_sigma: f32,
-    _pad: f32,
+    tau_syn_slow: f32, // synaptic decay for memory cells (types 2/3)
     // Phase 4 plasticity
     tau_pre: f32,
     tau_post: f32,
@@ -41,6 +41,9 @@ pub struct BrainScalars {
     pub dt: f32,
     pub syn_scale: f32,
     pub tau_syn: f32,
+    /// Synaptic decay for memory cells (neuron types 2/3): slow, NMDA-like, so a
+    /// recurrent assembly gets a smooth drive and can hold persistent activity.
+    pub tau_syn_slow: f32,
     pub tau_ou: f32,
     pub bg_mu: f32,
     pub bg_sigma: f32,
@@ -53,8 +56,9 @@ pub struct BrainScalars {
     pub a_minus: f32,
     pub lr: f32,
     pub w_max: f32,
-    // short-term synaptic depression on excitatory synapses (Tsodyks–Markram):
-    // fraction of transmitter used per spike (0 = off) and its recovery time.
+    // short-term synaptic depression on memory-cell (type 2) synapses
+    // (Tsodyks–Markram): fraction of transmitter used per spike (0 = off) and its
+    // recovery time.
     pub std_u: f32,
     pub std_tau_rec: f32,
 }
@@ -65,6 +69,7 @@ impl BrainScalars {
             dt: cfg.dt_ms,
             syn_scale: cfg.syn_scale,
             tau_syn: cfg.tau_syn_ms,
+            tau_syn_slow: 120.0,
             tau_ou: cfg.tau_ou_ms,
             bg_mu: cfg.bg_mu,
             bg_sigma: cfg.bg_sigma,
@@ -85,6 +90,7 @@ impl BrainScalars {
             dt,
             syn_scale: 1.0,
             tau_syn: 5.0,
+            tau_syn_slow: 120.0,
             tau_ou: 5.0,
             bg_mu: 0.0,
             bg_sigma: 0.0,
@@ -102,10 +108,21 @@ impl BrainScalars {
     }
 }
 
+/// Neuron type ids. Even = excitatory, odd = inhibitory (plasticity relies on
+/// this). Types 2/3 are "memory" variants of RS/FS: same Izhikevich dynamics, but
+/// slow (NMDA-like) synapses, and type 2 has short-term depression — the cells a
+/// working-memory attractor is built from.
+pub const T_RS: u32 = 0;
+pub const T_FS: u32 = 1;
+pub const T_RS_MEM: u32 = 2;
+pub const T_FS_MEM: u32 = 3;
+
 fn default_param_table() -> Vec<[f32; 4]> {
     vec![
         [0.02, 0.2, -65.0, 8.0], // 0: RS excitatory
         [0.10, 0.2, -65.0, 2.0], // 1: FS inhibitory
+        [0.02, 0.2, -65.0, 8.0], // 2: RS excitatory, memory cell (slow synapses + STD)
+        [0.10, 0.2, -65.0, 2.0], // 3: FS inhibitory, memory pool (slow synapses)
     ]
 }
 
@@ -183,7 +200,7 @@ pub fn build_connectivity(
                     let end = ((ti + 1) * chunk).min(n);
                     let mut local: Vec<(u32, u32, f32)> = Vec::new();
                     for pre in start..end {
-                        let w = if type_id[pre] == 0 { w_exc } else { -w_inh };
+                        let w = if type_id[pre] & 1 == 0 { w_exc } else { -w_inh }; // even = excitatory
                         let mut rng = Rng::new(
                             seed ^ 0xC0FFEE_1234 ^ (pre as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
                         );
@@ -309,6 +326,11 @@ impl Brain {
         let nn = n as usize;
         assert_eq!(type_id.len(), nn);
         let ptable = default_param_table();
+        assert!(
+            type_id.iter().all(|&t| (t as usize) < ptable.len()),
+            "unknown neuron type id (valid: 0..{})",
+            ptable.len()
+        );
 
         let mut v0 = vec![-65.0f32; nn];
         let mut u0 = vec![0.0f32; nn];
@@ -335,7 +357,7 @@ impl Brain {
             tau_ou: sc.tau_ou,
             bg_mu: sc.bg_mu,
             bg_sigma: sc.bg_sigma,
-            _pad: 0.0,
+            tau_syn_slow: sc.tau_syn_slow,
             tau_pre: sc.tau_pre,
             tau_post: sc.tau_post,
             tau_elig: sc.tau_elig,

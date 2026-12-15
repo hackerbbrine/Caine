@@ -24,6 +24,7 @@
 //! The bank is built as a flat edge list at an arbitrary neuron offset (`base`),
 //! so it can be dropped into a larger brain with `Connectivity::from_edges`.
 
+use crate::brain::{T_FS_MEM, T_RS_MEM};
 use std::ops::Range;
 
 /// Shape, synaptic strengths, and write drive of a working-memory bank.
@@ -90,11 +91,14 @@ pub fn edges(p: &WmParams, base: u32) -> Vec<(u32, u32, f32)> {
     e
 }
 
-/// Neuron types for the bank: slots are RS excitatory (0), the pool FS (1).
+/// Neuron types for the bank: slots are memory RS cells (`T_RS_MEM`), the pool
+/// memory FS cells (`T_FS_MEM`) — both run slow, NMDA-like synapses
+/// (`tau_syn_slow`), and the slot cells get short-term depression, so the bank
+/// holds state even inside a brain whose other cells use fast synapses.
 pub fn type_ids(p: &WmParams) -> Vec<u32> {
-    let mut t = vec![0u32; p.n()];
+    let mut t = vec![T_RS_MEM; p.n()];
     for v in t[p.n_mem()..].iter_mut() {
-        *v = 1;
+        *v = T_FS_MEM;
     }
     t
 }
@@ -178,7 +182,11 @@ mod tests {
         assert_eq!(e.len(), expect);
         let t = type_ids(&p);
         assert_eq!(t.len(), p.n());
-        assert_eq!(t.iter().filter(|&&x| x == 1).count(), p.inh);
+        assert_eq!(t.iter().filter(|&&x| x == T_FS_MEM).count(), p.inh);
+        assert_eq!(t.iter().filter(|&&x| x == T_RS_MEM).count(), p.n_mem());
+        // even = excitatory, odd = inhibitory (the plasticity kernel relies on it)
+        assert_eq!(T_RS_MEM % 2, 0);
+        assert_eq!(T_FS_MEM % 2, 1);
     }
 
     #[test]
