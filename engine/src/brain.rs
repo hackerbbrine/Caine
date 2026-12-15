@@ -232,6 +232,7 @@ pub struct Brain {
     pre_trace_buf: wgpu::Buffer,
     post_trace_buf: wgpu::Buffer,
     elig_buf: wgpu::Buffer,
+    plastic_mask_buf: wgpu::Buffer,
 
     synapses: u32,
     plastic: bool,
@@ -253,6 +254,23 @@ impl Brain {
         conn: &Connectivity,
         sc: BrainScalars,
         seed: u64,
+    ) -> Brain {
+        Brain::new_masked(device, queue, n, type_id, conn, sc, seed, None)
+    }
+
+    /// As `new`, but with a per-synapse plasticity mask (length = synapse count,
+    /// 1 = learnable, 0 = frozen). `None` means every synapse may learn (the
+    /// default). This lets a brain freeze a projection — e.g. a fixed random
+    /// retina→hidden expansion — and learn only the hidden→motor readout.
+    pub fn new_masked(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        n: u32,
+        type_id: &[u32],
+        conn: &Connectivity,
+        sc: BrainScalars,
+        seed: u64,
+        plastic_mask: Option<&[f32]>,
     ) -> Brain {
         let nn = n as usize;
         assert_eq!(type_id.len(), nn);
@@ -331,6 +349,14 @@ impl Brain {
         let pre_trace_buf = mk("pre_trace", bytemuck::cast_slice(&vec![0.0f32; nn]));
         let post_trace_buf = mk("post_trace", bytemuck::cast_slice(&vec![0.0f32; nn]));
         let elig_buf = mk("elig", bytemuck::cast_slice(&vec![0.0f32; e]));
+        let mask_vec: Vec<f32> = match plastic_mask {
+            Some(m) => {
+                assert_eq!(m.len(), e, "plastic_mask length must equal synapse count");
+                m.to_vec()
+            }
+            None => vec![1.0f32; e],
+        };
+        let plastic_mask_buf = mk("plastic_mask", bytemuck::cast_slice(&mask_vec));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("brain.wgsl"),
@@ -338,8 +364,8 @@ impl Brain {
         });
 
         // weight (13) is now read_write (plasticity writes it).
-        let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12);
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..17u32)
+        let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12 | 17);
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..18u32)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -383,6 +409,7 @@ impl Brain {
             &pre_trace_buf,
             &post_trace_buf,
             &elig_buf,
+            &plastic_mask_buf,
         ];
         let bg_entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
@@ -440,6 +467,7 @@ impl Brain {
             pre_trace_buf,
             post_trace_buf,
             elig_buf,
+            plastic_mask_buf,
             synapses: e as u32,
             plastic: sc.plastic,
             bind_group,

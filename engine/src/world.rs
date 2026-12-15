@@ -30,13 +30,22 @@ pub struct OrientWorld {
     spot_sigma: f32,  // target blob radius in pixels
     center_eps: f32,  // |offset| below this counts as "on target"
     rng: Rng,
+    hard: bool, // true = target anywhere off-centre (diagonals too); false = axis-dominant
     pub centered_steps: u64,
     pub total_steps: u64,
     hold: u32, // consecutive on-target steps (used to respawn)
 }
 
 impl OrientWorld {
+    #[allow(dead_code)] // used by unit tests and as the simple-task constructor
     pub fn new(w: usize, h: usize, seed: u64) -> Self {
+        Self::with_mode(w, h, seed, false)
+    }
+
+    /// `hard = true` spawns targets uniformly anywhere off-centre — including the
+    /// ambiguous 45° diagonals — which a single linear pixel→action readout
+    /// cannot separate well; it needs a nonlinear (hidden-layer) brain.
+    pub fn with_mode(w: usize, h: usize, seed: u64, hard: bool) -> Self {
         let mut world = OrientWorld {
             tx: 0.0,
             ty: 0.0,
@@ -46,6 +55,7 @@ impl OrientWorld {
             spot_sigma: (w.min(h) as f32) * 0.16,
             center_eps: 0.12,
             rng: Rng::new(seed ^ 0x_C0FFEE_u64),
+            hard,
             centered_steps: 0,
             total_steps: 0,
             hold: 0,
@@ -61,14 +71,25 @@ impl OrientWorld {
     pub fn respawn(&mut self) {
         let sx = if self.rng.f32() < 0.5 { -1.0 } else { 1.0 };
         let sy = if self.rng.f32() < 0.5 { -1.0 } else { 1.0 };
-        let dom = self.rng.range(0.5, 0.9);
-        let off = self.rng.range(0.0, 0.25);
-        if self.rng.f32() < 0.5 {
-            self.tx = sx * dom;
-            self.ty = sy * off;
+        if self.hard {
+            // Anywhere off-centre, both axes free (diagonals included).
+            loop {
+                self.tx = self.rng.range(-0.9, 0.9);
+                self.ty = self.rng.range(-0.9, 0.9);
+                if self.error() > 0.35 {
+                    break;
+                }
+            }
         } else {
-            self.tx = sx * off;
-            self.ty = sy * dom;
+            let dom = self.rng.range(0.5, 0.9);
+            let off = self.rng.range(0.0, 0.25);
+            if self.rng.f32() < 0.5 {
+                self.tx = sx * dom;
+                self.ty = sy * off;
+            } else {
+                self.tx = sx * off;
+                self.ty = sy * dom;
+            }
         }
         self.hold = 0;
     }
@@ -110,11 +131,7 @@ impl OrientWorld {
     /// the target pays off; turning away costs.
     pub fn step(&mut self, act: [f32; 4]) -> f32 {
         let prev = self.error();
-        let net_h = act[1] - act[0]; // right − left
-        let net_v = act[2] - act[3]; // up − down
-        // Moving the gaze toward the target reduces the offset.
-        self.tx = (self.tx - net_h * self.gain).clamp(-1.0, 1.0);
-        self.ty = (self.ty - net_v * self.gain).clamp(-1.0, 1.0);
+        self.apply(act);
         let now = self.error();
 
         self.total_steps += 1;
@@ -135,6 +152,23 @@ impl OrientWorld {
         let improve = (prev - now) / self.gain; // in [-~1.4, ~1.4]
         let bonus = if now <= self.center_eps { 0.3 } else { 0.0 };
         (improve + bonus).clamp(-1.0, 1.0)
+    }
+
+    /// Move the gaze by one control step (no reward, no respawn bookkeeping):
+    /// turning toward the target reduces its offset. Used for closed-loop
+    /// tracking, where the respawn-on-hold logic of `step` is not wanted.
+    pub fn apply(&mut self, act: [f32; 4]) {
+        let net_h = act[1] - act[0]; // right − left
+        let net_v = act[2] - act[3]; // up − down
+        self.tx = (self.tx - net_h * self.gain).clamp(-1.0, 1.0);
+        self.ty = (self.ty - net_v * self.gain).clamp(-1.0, 1.0);
+    }
+
+    /// Nudge the target by a small random walk — the world moving on its own, so
+    /// Caine has to keep *following* it rather than parking on a static dot.
+    pub fn drift(&mut self, rng: &mut Rng, amp: f32) {
+        self.tx = (self.tx + rng.range(-amp, amp)).clamp(-1.0, 1.0);
+        self.ty = (self.ty + rng.range(-amp, amp)).clamp(-1.0, 1.0);
     }
 
     /// Reward a one-hot gaze action *would* earn from the current state,

@@ -46,6 +46,9 @@ struct Params {
 @group(0) @binding(14) var<storage, read_write> pre_trace: array<f32>;
 @group(0) @binding(15) var<storage, read_write> post_trace: array<f32>;
 @group(0) @binding(16) var<storage, read_write> elig: array<f32>;
+// Per-synapse plasticity gate: 1 = this synapse may learn, 0 = frozen. Lets a
+// brain have a fixed projection (e.g. retina→hidden) feeding a learned readout.
+@group(0) @binding(17) var<storage, read> plastic_mask: array<f32>;
 
 // ── PRNG (xorshift32 + Box–Muller) ──────────────────────────────────────────
 fn xorshift32(s: u32) -> u32 {
@@ -158,7 +161,7 @@ fn plasticity(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (spike[pre] == 1u) { e -= P.a_minus * post_tr; }
         elig[s] = e;
 
-        if (rstep != 0.0) {
+        if (rstep != 0.0 && plastic_mask[s] != 0.0) {
             weight[s] = clamp(weight[s] + rstep * e, 0.0, P.w_max);
         }
     }

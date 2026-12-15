@@ -60,7 +60,9 @@ if ($Teach) {
     # target. Its brain is purpose-built (small), so -Neurons/-Load/-Save are
     # not used here.
     $engineArgs = @("--embody")
-    Write-Host "[run] starting engine: embodied teaching (orient-to-target)..." -ForegroundColor Green
+    if ($Load) { $engineArgs += @("--load", $Load) } # resume a taught brain
+    if ($Save) { $engineArgs += @("--save", $Save) } # persist the taught brain
+    Write-Host "[run] starting engine: embodied teaching (orient + track a target)..." -ForegroundColor Green
 } else {
     $engineArgs = @("--n", $Neurons)
     if ($Load) { $engineArgs += @("--load", $Load) }

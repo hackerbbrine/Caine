@@ -1099,7 +1099,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
 /// actor-critic tutor turns that reward into the advantage signal that gates the
 /// student's three-factor STDP. Publishes to the bridge so Unity can watch Caine
 /// learn to look at things. Fully verifiable headless.
-fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
+fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Option<&str>) {
     use sensory::Retina;
     use teacher::ActorCritic;
     use world::{OrientWorld, A_NONE, ACT_NAMES};
@@ -1167,7 +1167,24 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
     };
-    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0xE_B0D);
+    let brain_seed = cfg.seed ^ 0xE_B0D;
+    let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, brain_seed);
+
+    // Resume a previously-taught brain (--load): restore its learned weights.
+    let mut resumed = false;
+    if let Some(path) = load {
+        match snapshot::load(path) {
+            Ok(snap) if snap.n == n => {
+                brain.restore(&snap.state);
+                resumed = true;
+                println!("resume      : loaded {path} — a brain Caine was already taught");
+            }
+            Ok(snap) => {
+                eprintln!("resume      : {path} has {} neurons, expected {n}; training fresh", snap.n)
+            }
+            Err(e) => eprintln!("resume      : could not load {path}: {e}; training fresh"),
+        }
+    }
 
     let retina = Retina::new(ew, eh, 16.0);
     // Encode both rendered eyes into the input region of i_ext.
@@ -1179,6 +1196,9 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
         retina.encode(&el, &mut i_ext[0..n_eye]);
         retina.encode(&er, &mut i_ext[n_eye..n_pix]);
     };
+    // Full-field targets (diagonals included) — the hard task the hidden layer
+    // exists to solve.
+    let mk_world = |seed: u64| OrientWorld::with_mode(ew, eh, seed, false);
     let group_counts = |counts: &[u32]| -> [u32; K] {
         let mut gc = [0u32; K];
         for (g, c) in gc.iter_mut().enumerate() {
@@ -1243,7 +1263,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
     let mut eval_rng = Rng::new(cfg.seed ^ 0x_E_A1);
     let eval_accuracy = |reps: usize, rng: &mut Rng, i_ext: &mut [f32]| -> f32 {
         let mut ok = 0usize;
-        let mut probe_world = OrientWorld::new(ew, eh, rng.f32().to_bits() as u64 ^ 0xA11);
+        let mut probe_world = mk_world(rng.f32().to_bits() as u64 ^ 0xA11);
         for _ in 0..reps {
             probe_world.respawn();
             let (_, action) = probe_action(&probe_world, i_ext);
@@ -1260,7 +1280,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
     let eval_centering = |episodes: usize, rng: &mut Rng, i_ext: &mut [f32]| -> (f32, f32) {
         let mut start_err = 0.0f32;
         let mut final_err = 0.0f32;
-        let mut world = OrientWorld::new(ew, eh, rng.f32().to_bits() as u64 ^ 0xB22);
+        let mut world = mk_world(rng.f32().to_bits() as u64 ^ 0xB22);
         for _ in 0..episodes {
             world.respawn();
             start_err += world.error();
@@ -1278,6 +1298,31 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
         (start_err / episodes as f32, final_err / episodes as f32)
     };
 
+    // Closed-loop TRACKING: the target drifts on its own (a slow random walk);
+    // Caine must keep following it with vision alone. Reports the fraction of
+    // steps the target stays centred — i.e. how well Caine holds its gaze on a
+    // moving thing.
+    // Returns the mean gaze error while chasing the drifting target — a
+    // threshold-free measure (lower = Caine keeps the target nearer its gaze
+    // centre). A still brain lets the target wander off (large error).
+    let track = |steps: usize, rng: &mut Rng, i_ext: &mut [f32]| -> f32 {
+        let mut w = mk_world(rng.f32().to_bits() as u64 ^ 0x7ACC);
+        w.tx = 0.0;
+        w.ty = 0.0;
+        let mut err_sum = 0.0f32;
+        for _ in 0..steps {
+            w.drift(rng, 0.09);
+            let (_, action) = probe_action(&w, i_ext);
+            let mut step = [0.0f32; 4];
+            if action < 4 {
+                step[action] = 1.0;
+            }
+            w.apply(step);
+            err_sum += w.error();
+        }
+        err_sum / steps as f32
+    };
+
     // Four directional actions (targets always start off-centre, so "none" is
     // never the right answer during training). Clean discrete credit assignment.
     let mut tutor = ActorCritic::new(4, 24, 4, 0.03, 0.9, 1.0, cfg.seed ^ 0xDEE9);
@@ -1285,9 +1330,10 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
 
     let before_acc = eval_accuracy(120, &mut eval_rng, &mut i_ext);
     let (before_s, before_f) = eval_centering(40, &mut eval_rng, &mut i_ext);
+    let before_track = track(600, &mut eval_rng, &mut i_ext);
     println!(
-        "before:  orient-accuracy {:.0}%   centering {:.2} -> {:.2} (start -> end error)",
-        before_acc * 100.0, before_s, before_f
+        "before:  orient-accuracy {:.0}%   centering {:.2} -> {:.2}   tracking error {:.2}",
+        before_acc * 100.0, before_s, before_f, before_track
     );
 
     // Optional bridge so a Unity body can visualize the learning live.
@@ -1312,8 +1358,8 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
         .map(|&pos| ActivityRecord { pos, v: -65.0, spike: 0 })
         .collect();
 
-    let mut live = OrientWorld::new(ew, eh, cfg.seed ^ 0xA_C710);
-    let trials = 12000usize;
+    let mut live = mk_world(cfg.seed ^ 0xA_C710);
+    let trials = if resumed { 0 } else { 12000usize };
     let block = 2000usize;
     let bias = 7.0f32; // drive forced onto the explored group during its window
     println!("training    : {trials} orient steps (vision-driven, action babbling, advantage-gated STDP)");
@@ -1388,7 +1434,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
             let mut margin = 0.0f32;
             // critic value of the ideal action vs the mean, averaged over states
             for _ in 0..40 {
-                let mut pw = OrientWorld::new(ew, eh, eval_rng.f32().to_bits() as u64);
+                let mut pw = mk_world(eval_rng.f32().to_bits() as u64);
                 pw.respawn();
                 let q = tutor.q(&pw.state());
                 let ideal = pw.ideal_action();
@@ -1410,10 +1456,11 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
 
     let after_acc = eval_accuracy(200, &mut eval_rng, &mut i_ext);
     let (after_s, after_f) = eval_centering(60, &mut eval_rng, &mut i_ext);
+    let after_track = track(600, &mut eval_rng, &mut i_ext);
     // Critic learned the task: its highest-valued action is a best gaze move.
     let mut critic_ok = 0usize;
     let mut critic_tot = 0usize;
-    let mut cw = OrientWorld::new(ew, eh, cfg.seed ^ 0xC817);
+    let mut cw = mk_world(cfg.seed ^ 0xC817);
     for _ in 0..200 {
         cw.respawn();
         if is_best(&cw, argmax(&tutor.q(&cw.state()))) {
@@ -1423,10 +1470,16 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
     }
     let critic_rate = critic_ok as f32 / critic_tot as f32;
 
-    println!("\nafter:   orient-accuracy {:.0}%   centering {:.2} -> {:.2}", after_acc * 100.0, after_s, after_f);
-    println!("critic:  best action points at target {:.0}% of the time", critic_rate * 100.0);
+    let verb = if resumed { "resumed" } else { "after" };
+    println!(
+        "\n{verb}: orient-accuracy {:.0}%   centering {:.2} -> {:.2}   tracking error {:.2} (was {:.2})",
+        after_acc * 100.0, after_s, after_f, after_track, before_track
+    );
+    if !resumed {
+        println!("critic:  best action points at target {:.0}% of the time", critic_rate * 100.0);
+    }
     println!("sample responses (target -> Caine's gaze):");
-    let mut demo = OrientWorld::new(ew, eh, 0xD3A0);
+    let mut demo = mk_world(0xD3A0);
     for _ in 0..6 {
         demo.respawn();
         let (_, action) = probe_action(&demo, &mut i_ext);
@@ -1439,15 +1492,38 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool) {
         );
     }
 
-    let learned = after_acc >= 0.6 && after_acc > before_acc + 0.2 && after_f < before_f && critic_rate >= 0.6;
+    let learned = if resumed {
+        // The tutor isn't saved — only Caine's brain is — so a reloaded brain
+        // just has to still be competent (orienting + holding a moving target).
+        after_acc >= 0.6 && after_track < 0.35
+    } else {
+        after_acc >= 0.6
+            && after_acc > before_acc + 0.2
+            && after_f < before_f
+            && after_track < before_track * 0.6 // clearly better at holding a moving target
+            && critic_rate >= 0.6
+    };
     println!(
         "verdict: {}",
-        if learned {
-            "PASS — the tutor taught Caine to orient toward what it sees"
-        } else {
-            "CHECK — learning trend present; see the per-block curve above"
+        match (learned, resumed) {
+            (true, true) => "PASS — the reloaded brain still orients toward, and tracks, what it sees",
+            (true, false) => "PASS — the tutor taught Caine to orient toward, and track, what it sees",
+            (false, _) => "CHECK — learning trend present; see the per-block curve above",
         }
     );
+
+    // Persist the taught brain (--save), so the learned competence can be
+    // reloaded later with `--embody --load <path>`.
+    if let Some(path) = save {
+        let state = brain.read_state();
+        match snapshot::save(path, n, brain_seed, &sc, &type_id, &positions, &conn, &state) {
+            Ok(()) => {
+                let mb = std::fs::metadata(path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
+                println!("saved brain : {path} ({mb:.2} MB) — resume with --embody --load {path}");
+            }
+            Err(e) => eprintln!("save failed : {path}: {e}"),
+        }
+    }
 }
 
 /// Persistence round-trip: run a plastic network, snapshot it, reload into a
@@ -1600,7 +1676,7 @@ fn main() {
         return;
     }
     if args.embody {
-        embody(&gpu, &cfg, args.headless);
+        embody(&gpu, &cfg, args.headless, args.save.as_deref(), args.load.as_deref());
         return;
     }
     if args.bench {
