@@ -15,7 +15,7 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
 | Per-synapse plasticity mask: freeze a projection, learn only a readout (enables layered brains) | `shaders/brain.wgsl`, `brain.rs` (`Brain::new_masked`) | `--snaptest`/`--teachtest` (mask=all-1 ⇒ unchanged) |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
-| Embodied teaching: the deep-RL tutor trains Caine to orient toward a target it sees | `world.rs`, `main.rs` embody | `--embody` |
+| Embodied teaching: the deep-RL tutor trains Caine to orient toward (and track) a target anywhere it sees, via two-axis gaze | `world.rs`, `main.rs` embody | `--embody` |
 | Persistence: save/resume the whole brain bit-for-bit | `snapshot.rs`, `brain.rs` | `--snaptest` |
 | Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
@@ -82,22 +82,37 @@ brings the target toward centre; the actor-critic tutor turns that reward into
 the **advantage** signal that gates the student's three-factor STDP — exactly the
 mechanism proven in `--teachtest`, now closed around a body and a world.
 
-`--embody` trains on the GPU and self-scores three ways:
+`--embody` trains on the GPU and self-scores three ways, now on the **hard
+full-field task** — targets anywhere off-centre, diagonals included:
 
-- **Open-loop orient accuracy** (does Caine's gaze move pick a best direction for
-  what it sees?): **~0% → 80–87%** across seeds.
+- **Open-loop orient accuracy** (does Caine's gaze *move* — single axis or
+  diagonal — capture ≥85% of the best one-step centring for what it sees?):
+  **~0% → 66–76%** across seeds, on the full-field task.
 - **Closed-loop centering** (drop a target off-centre, let Caine drive its own
-  gaze with vision alone): mean error **0.72 → ~0.22** — Caine pulls the target
+  gaze with vision alone): mean error **~0.75 → ~0.22** — Caine pulls the target
   most of the way to centre.
 - **Tracking a moving target** (the target drifts on a random walk; Caine must
-  keep following it): mean gaze error **~0.85 → ~0.24** — Caine holds its gaze on
-  a thing that won't sit still.
+  keep following it): mean gaze error **~0.6–0.8 → ~0.24** — Caine holds its gaze
+  on a thing that won't sit still.
 
-The critic reaches **100%** best-action agreement; PASS across seeds. The brain is
-purpose-built and small (two retinas → four gaze groups with cross-inhibition
-WTA) so the whole embodied loop is verifiable headless; with `--embody` (no
-`--headless`) it publishes to the bridge so the Unity body visualizes Caine
-learning to look at things (`./run_caine.ps1 -Teach`).
+The critic reaches **81–96%** best-single-action agreement; PASS across seeds.
+The brain is purpose-built and small (two retinas → four gaze groups) so the
+whole embodied loop is verifiable headless; with `--embody` (no `--headless`) it
+publishes to the bridge so the Unity body visualizes Caine learning to look at
+things (`./run_caine.ps1 -Teach`).
+
+**Two-axis gaze (the full-field win, 2026-12-14):** the four gaze groups no
+longer fight in one 4-way winner-take-all; they form **two independent 2-way
+competitions** — horizontal (left↔right) and vertical (up↔down), each group
+inhibited only by its axis partner (`g ^ 1`). Each axis is independently linearly
+separable from the retina (is the blob left/right? up/down?), so a **diagonal
+target drives a horizontal AND a vertical group at once** and Caine executes a
+two-direction gaze move in a single step (see the `RU`/`LD` sample responses).
+This is what finally wins the full-field (diagonal) task — and it's an
+*architectural* fix (split the output competition to match the task's two axes),
+not the hidden layer the earlier attempt reached for. The honest negative result
+below still stands: a random fixed hidden layer + Hebbian readout did not help;
+the right move was decomposing the action space.
 
 **Persistence:** `--embody --save <path>` writes the taught brain (~0.3 MB);
 `--embody --load <path>` reloads it and it is immediately competent without
@@ -111,9 +126,11 @@ task at ~94%, but the spiking Hebbian readout does not beat the direct readout
 (it even trails it on the lateral task, ~66% vs ~82%) — reward-gated Hebbian
 learning doesn't exploit a random basis the way gradient descent does. So the
 shipped brain keeps the direct readout; the mask + `new_masked` remain as the
-groundwork for a properly-trained hidden layer. Next: a hidden layer whose
-readout is trained well enough to win the full-field task; pre-train a policy
-offline and offload the critic to the spare 3080; richer multi-object worlds.
+groundwork for a properly-trained hidden layer. The full-field task itself is now
+won by the two-axis decomposition above (no hidden layer needed). Next: pre-train
+a policy offline and offload the critic to the spare 3080; richer multi-object
+worlds (multiple targets, a distractor to ignore); scaling the embodied tutor
+loop to the full 100k reservoir brain.
 
 ## Unity body (done 2026-12-05)
 

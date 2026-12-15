@@ -1102,7 +1102,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
 fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Option<&str>) {
     use sensory::Retina;
     use teacher::ActorCritic;
-    use world::{OrientWorld, A_NONE, ACT_NAMES};
+    use world::{OrientWorld, ACT_NAMES};
 
     const K: usize = 4; // gaze actions: left, right, up, down (+ implicit "none")
     let (ew, eh) = (13usize, 9usize); // retina per eye
@@ -1119,11 +1119,12 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
 
     println!("\n=== embodied: tutor teaches Caine to orient toward a target ===");
     println!(
-        "brain       : {n} neurons  (2x{ew}x{eh} retinas -> {K} gaze groups, cross-inhibition WTA)"
+        "brain       : {n} neurons  (2x{ew}x{eh} retinas -> {K} gaze groups, two-axis WTA)"
     );
 
     // Connectivity (CSC): every pixel of both eyes → every gaze group (plastic);
-    // each group drives its own inhibitory pool, which suppresses all OTHERS.
+    // each group drives its own inhibitory pool, which suppresses ONLY its axis
+    // partner (left↔right, up↔down) — two independent competitions, not one.
     let mut offsets = vec![0u32; n as usize + 1];
     let mut pre_index: Vec<u32> = Vec::new();
     let mut weight: Vec<f32> = Vec::new();
@@ -1135,14 +1136,15 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
                 pre_index.push(pre as u32);
                 weight.push(w_init);
             }
-            for other in 0..K {
-                if other == g_self {
-                    continue;
-                }
-                for pre in inh_lo(other)..inh_lo(other) + k_inh {
-                    pre_index.push(pre as u32);
-                    weight.push(-w_fb);
-                }
+            // Two independent 2-way competitions: horizontal (left↔right) and
+            // vertical (up↔down). A group is inhibited ONLY by its axis partner
+            // (g ^ 1: 0↔1, 2↔3), so a diagonal target can drive one horizontal
+            // AND one vertical group at once — the key to the full-field task
+            // without any hidden layer.
+            let partner = g_self ^ 1;
+            for pre in inh_lo(partner)..inh_lo(partner) + k_inh {
+                pre_index.push(pre as u32);
+                weight.push(-w_fb);
             }
         } else if let Some(g) = in_inh {
             for pre in grp_lo(g)..grp_lo(g) + out_n {
@@ -1196,9 +1198,10 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         retina.encode(&el, &mut i_ext[0..n_eye]);
         retina.encode(&er, &mut i_ext[n_eye..n_pix]);
     };
-    // Full-field targets (diagonals included) — the hard task the hidden layer
-    // exists to solve.
-    let mk_world = |seed: u64| OrientWorld::with_mode(ew, eh, seed, false);
+    // Full-field targets, diagonals included — the hard task. Caine solves it by
+    // decomposing gaze into two independent axes (the 2-way WTA wired above), so
+    // a diagonal target drives a horizontal AND a vertical move in one step.
+    let mk_world = |seed: u64| OrientWorld::with_mode(ew, eh, seed, true);
     let group_counts = |counts: &[u32]| -> [u32; K] {
         let mut gc = [0u32; K];
         for (g, c) in gc.iter_mut().enumerate() {
@@ -1206,22 +1209,26 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         }
         gc
     };
-    // Decode the four group counts into graded activations and a discrete action.
+    // Decode the four group counts into graded activations plus a clean gaze
+    // *move*: each axis independently picks its winner (if it fired enough), so
+    // the move can be a single direction OR a diagonal (one horizontal + one
+    // vertical). `combo` is the 2-hot action the body actually executes.
     let min_spikes = (out_n / 3) as u32;
-    let decode = |gc: &[u32; K]| -> ([f32; 4], usize) {
+    let decode = |gc: &[u32; K]| -> ([f32; 4], [f32; 4]) {
         let mut act = [0.0f32; 4];
         for i in 0..K {
             act[i] = (gc[i] as f32 / out_n as f32).min(1.0);
         }
-        let (mut best, mut bc) = (0usize, gc[0]);
-        for i in 1..K {
-            if gc[i] > bc {
-                bc = gc[i];
-                best = i;
-            }
+        let mut combo = [0.0f32; 4];
+        // horizontal axis: left (0) vs right (1)
+        if gc[0].max(gc[1]) >= min_spikes {
+            if gc[0] >= gc[1] { combo[0] = 1.0; } else { combo[1] = 1.0; }
         }
-        let action = if bc < min_spikes { A_NONE } else { best };
-        (act, action)
+        // vertical axis: up (2) vs down (3)
+        if gc[2].max(gc[3]) >= min_spikes {
+            if gc[2] >= gc[3] { combo[2] = 1.0; } else { combo[3] = 1.0; }
+        }
+        (act, combo)
     };
 
     let mut i_ext = vec![0.0f32; n as usize];
@@ -1231,7 +1238,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
     const EVAL_MS: u32 = 60;
 
     // Non-plastic, no-babble probe: what does Caine do from vision alone?
-    let probe_action = |world: &OrientWorld, i_ext: &mut [f32]| -> ([f32; 4], usize) {
+    let probe_action = |world: &OrientWorld, i_ext: &mut [f32]| -> ([f32; 4], [f32; 4]) {
         encode_eyes(world, i_ext);
         for v in i_ext[n_pix..].iter_mut() {
             *v = 0.0;
@@ -1253,10 +1260,26 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         }
         v
     };
-    // A gaze choice is "correct" if it is (within a tolerance) the best of the
-    // four moves at centring the target — so a 45° target accepts either axis,
-    // but picking a direction that merely helps a little does not count.
-    let is_best = |w: &OrientWorld, action: usize| -> bool {
+    // The nine one-step gaze moves: stay put, one of four single axes, or one of
+    // four diagonals (a horizontal + a vertical together).
+    let combos: [[f32; 4]; 9] = [
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0],
+    ];
+    // Caine's chosen gaze (possibly a diagonal) counts as correct when it
+    // captures at least 85% of the best one-step centring available from this
+    // view — a scale-free bar that a true 45° target can only clear by moving
+    // BOTH axes, not just the dominant one.
+    let is_best_combo = |w: &OrientWorld, combo: &[f32; 4]| -> bool {
+        let best = combos.iter().map(|c| w.preview(*c)).fold(f32::MIN, f32::max);
+        best > 1e-3 && w.preview(*combo) >= 0.85 * best
+    };
+    // Single-axis criterion for scoring the 4-way discrete critic (it only ever
+    // proposes one axis): is its pick the best of the four single moves?
+    let is_best_single = |w: &OrientWorld, action: usize| -> bool {
         let best = (0..4).map(|a| w.preview(one_hot(a))).fold(f32::MIN, f32::max);
         best > 1e-3 && w.preview(one_hot(action)) >= best - 0.05
     };
@@ -1266,8 +1289,8 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         let mut probe_world = mk_world(rng.f32().to_bits() as u64 ^ 0xA11);
         for _ in 0..reps {
             probe_world.respawn();
-            let (_, action) = probe_action(&probe_world, i_ext);
-            if action < 4 && is_best(&probe_world, action) {
+            let (_, combo) = probe_action(&probe_world, i_ext);
+            if is_best_combo(&probe_world, &combo) {
                 ok += 1;
             }
         }
@@ -1285,13 +1308,9 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
             world.respawn();
             start_err += world.error();
             for _ in 0..24 {
-                let (_, action) = probe_action(&world, i_ext);
-                // Apply the brain's decoded choice as a clean one-hot gaze step.
-                let mut step = [0.0f32; 4];
-                if action < 4 {
-                    step[action] = 1.0;
-                }
-                world.step(step);
+                let (_, combo) = probe_action(&world, i_ext);
+                // Apply the brain's decoded gaze move (single axis or diagonal).
+                world.step(combo);
             }
             final_err += world.error();
         }
@@ -1312,12 +1331,8 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         let mut err_sum = 0.0f32;
         for _ in 0..steps {
             w.drift(rng, 0.09);
-            let (_, action) = probe_action(&w, i_ext);
-            let mut step = [0.0f32; 4];
-            if action < 4 {
-                step[action] = 1.0;
-            }
-            w.apply(step);
+            let (_, combo) = probe_action(&w, i_ext);
+            w.apply(combo);
             err_sum += w.error();
         }
         err_sum / steps as f32
@@ -1463,7 +1478,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
     let mut cw = mk_world(cfg.seed ^ 0xC817);
     for _ in 0..200 {
         cw.respawn();
-        if is_best(&cw, argmax(&tutor.q(&cw.state()))) {
+        if is_best_single(&cw, argmax(&tutor.q(&cw.state()))) {
             critic_ok += 1;
         }
         critic_tot += 1;
@@ -1479,16 +1494,25 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         println!("critic:  best action points at target {:.0}% of the time", critic_rate * 100.0);
     }
     println!("sample responses (target -> Caine's gaze):");
+    let combo_name = |c: &[f32; 4]| -> String {
+        let mut s = String::new();
+        if c[0] > 0.5 { s.push('L'); }
+        if c[1] > 0.5 { s.push('R'); }
+        if c[2] > 0.5 { s.push('U'); }
+        if c[3] > 0.5 { s.push('D'); }
+        if s.is_empty() { s.push('.'); }
+        s
+    };
     let mut demo = mk_world(0xD3A0);
     for _ in 0..6 {
         demo.respawn();
-        let (_, action) = probe_action(&demo, &mut i_ext);
+        let (_, combo) = probe_action(&demo, &mut i_ext);
         println!(
-            "   target ({:+.2},{:+.2}) ideal {:>5} -> Caine {:>5} {}",
+            "   target ({:+.2},{:+.2}) ideal {:>5} -> Caine {:>3} {}",
             demo.tx, demo.ty,
             ACT_NAMES[demo.ideal_action()],
-            ACT_NAMES[action],
-            if action < 4 && is_best(&demo, action) { "ok" } else { ".." }
+            combo_name(&combo),
+            if is_best_combo(&demo, &combo) { "ok" } else { ".." }
         );
     }
 
