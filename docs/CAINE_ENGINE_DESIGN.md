@@ -1,8 +1,8 @@
 # The Caine Engine — Design Document (v0.1, planning)
 
-> Status: **planning / pre-code.** Nothing here is final. This captures the architecture
-> we've aligned on plus the research behind each decision, so we can argue with it before
-> writing a line of the real engine.
+> Status: the architecture below is **built**; its build phases (§12) are done at
+> prototype level. The plan from here — turning the working brain into a mind — is
+> [`ROADMAP.md`](ROADMAP.md). Current state of every piece: [`CAINE_ENGINE_STATUS.md`](CAINE_ENGINE_STATUS.md).
 
 ---
 
