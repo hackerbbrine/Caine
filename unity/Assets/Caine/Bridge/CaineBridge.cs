@@ -1,10 +1,12 @@
-// Caine Engine ↔ Unity shared-memory bridge client (protocol v4).
+// Caine Engine ↔ Unity shared-memory bridge client (protocol v5).
 // File-backed mmap at %TEMP%/caine_bridge.shm. See docs/UNITY_INTEGRATION.md.
 //   - activity (engine→Unity): double-buffered, newest-wins by write_buffer_index
 //   - sensory region (Unity→engine): write senses, set valid=1
 //   - teacher block (Unity→engine, v4): where the target really is (tutor only)
 //   - motor region  (engine→Unity): motor_tick, activation[6], pressed[6],
 //                                   gaze[4], gaze_tick (v4)
+//   - interior region (Unity→engine, v5): interoception — energy, pain,
+//                                   last-eat tick (appended after motor)
 
 using System;
 using System.IO;
@@ -36,12 +38,15 @@ namespace Caine
                    O_SENS_EW = 0x34, O_SENS_EH = 0x38, O_MOTOR_OFF = 0x3C,
                    O_COMMAND = 0x80, O_PROTO = 0x04,
                    O_TEACH_VALID = 0x84, O_TEACH_TX = 0x88, O_TEACH_TY = 0x8C, O_TEACH_VIS = 0x90;
+        const long O_INTERIOR_OFF = 0x40; // v5: interior_region_offset (0 = none)
+        public const int INTERIOR_BYTES = 32;
 
         public const uint CMD_NONE = 0, CMD_PAUSE = 1, CMD_RESUME = 2, CMD_RESET = 3;
 
         MemoryMappedFile _mmf;
         MemoryMappedViewAccessor _acc;
         long _act0, _act1, _sensOff, _motorOff;
+        long _interiorOff; // v5; 0 = the engine has no interior region
 
         public int NeuronCount { get; private set; }
         public int SenseVecN { get; private set; }
@@ -83,6 +88,8 @@ namespace Caine
             _sensOff = _acc.ReadUInt32(O_SENS_OFF);
             _motorOff = _acc.ReadUInt32(O_MOTOR_OFF);
             GazeTick = _acc.ReadUInt32(_motorOff + 4 + 8L * CONTROLS + 4L * GAZE);
+            _interiorOff = Protocol >= 5 ? _acc.ReadUInt32(O_INTERIOR_OFF) : 0;
+            if (_interiorOff + INTERIOR_BYTES > _acc.Capacity) _interiorOff = 0;
             Debug.Log($"[Caine] bridge open (protocol v{Protocol}): {NeuronCount} neurons, eyes {EyeW}x{EyeH}, " +
                       $"audio {AudioSamples}, sense_vec {SenseVecN}");
             return true;
@@ -182,6 +189,26 @@ namespace Caine
             _acc.Write(O_TEACH_TY, ty);
             _acc.Write(O_TEACH_VIS, visible ? 1f : 0f);
             _acc.Write(O_TEACH_VALID, (uint)1);
+        }
+
+        /// True when the engine has an interior (interoception) region (v5).
+        public bool HasInterior => _acc != null && _interiorOff > 0;
+
+        /// Tell the engine how Caine's body is (v5 interior block): energy and
+        /// pain in [0,1], the bridge tick of his last meal (0 = never), meal and
+        /// startle counters (bumped once per event), and hazard exposure [0,1].
+        public void WriteInterior(float energy, float pain, uint lastEatTick,
+                                  uint eatCount, uint startleCount, float hazard)
+        {
+            if (!HasInterior) return;
+            long o = _interiorOff;
+            _acc.Write(o + 4, energy);
+            _acc.Write(o + 8, pain);
+            _acc.Write(o + 12, lastEatTick);
+            _acc.Write(o + 16, eatCount);
+            _acc.Write(o + 20, startleCount);
+            _acc.Write(o + 24, hazard);
+            _acc.Write(o, (uint)1); // valid last
         }
 
         public void SendCommand(uint cmd) => _acc?.Write(O_COMMAND, cmd);

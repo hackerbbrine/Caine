@@ -9,6 +9,7 @@
 //!   0x28 u32 sensory_region_offset  0x2C u32 sense_vec_floats
 //!   0x30 u32 audio_samples          0x34 u32 eye_w   0x38 u32 eye_h
 //!   0x3C u32 motor_region_offset
+//!   0x40 u32 interior_region_offset (protocol v5; 0 = none)
 //!   0x80 u32 command (Unity→engine)
 //!   0x84 teacher block (Unity→engine, protocol v4): where the target really
 //!        is, for the tutor and for logging — never shown to the brain:
@@ -38,6 +39,16 @@
 //!                               memory map holds, 0 = right, counter-clockwise)
 //!         +80 u32 memory_dirs  (how many directions the map has)
 //!         +84 f32 dopamine     (the last dopamine, signed)
+//!   interior region (Unity→engine, protocol v5), appended after the motor
+//!   region at interior_region_offset — interoception, how his body is:
+//!     +0  u32 valid          (1 = the fields below are current; stays set)
+//!     +4  f32 energy         (0..1: decays with time, rises when he eats)
+//!     +8  f32 pain           (0..1: jumps on a hurt, fades over ~1 s)
+//!     +12 u32 last_eat_tick  (bridge tick_counter when he last ate; 0 = never)
+//!     +16 u32 eat_count      (bumped once per meal)
+//!     +20 u32 startle_count  (bumped once per pain/startle event)
+//!     +24 f32 hazard         (0..1: how close/exposed to a hazard right now)
+//!     +28 u32 reserved
 //!
 //! Sync is flag-based (newest-wins): engine writes the non-fresh buffer, then
 //! atomically flips write_buffer_index and bumps tick_counter. Unity always
@@ -51,7 +62,7 @@ use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
 pub const MAGIC: u32 = 0x4341_494E; // "CAIN"
-pub const PROTO: u32 = 4;
+pub const PROTO: u32 = 5;
 
 const HEADER_SIZE: usize = 128; // 0x80
 const CONTROL_SIZE: usize = 64;
@@ -78,6 +89,9 @@ const O_TEACH_VALID: usize = 0x84;
 const O_TEACH_TX: usize = 0x88;
 const O_TEACH_TY: usize = 0x8C;
 const O_TEACH_VIS: usize = 0x90;
+const O_INTERIOR_OFF: usize = 0x40; // protocol v5
+/// Interior (interoception) region byte size, protocol v5.
+pub const INTERIOR_BYTES: usize = 32;
 
 /// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32)
 /// + gaze[4](f32) + gaze_tick(u32).
@@ -147,7 +161,8 @@ impl Bridge {
         let act_bytes = n * REC_SIZE;
         let sens_off = HEADER_SIZE + CONTROL_SIZE + 2 * act_bytes;
         let motor_off = sens_off + sens.bytes();
-        let total = motor_off + MOTOR_BYTES;
+        let interior_off = motor_off + MOTOR_BYTES; // v5: appended last
+        let total = interior_off + INTERIOR_BYTES;
 
         let path = std::env::temp_dir().join("caine_bridge.shm");
         let file = OpenOptions::new()
@@ -189,6 +204,8 @@ impl Bridge {
         b.put_u32(O_MOTOR_OFF, motor_off as u32);
         b.put_u32(O_COMMAND, CMD_NONE);
         b.put_u32(O_TEACH_VALID, 0);
+        b.put_u32(O_INTERIOR_OFF, interior_off as u32);
+        b.put_u32(interior_off, 0); // interior not yet valid
         b.put_u32(sens_off, 0); // senses not yet valid
         b.put_u32(motor_off, 0); // motor_tick = 0
         b.put_u32(motor_off + O_GAZE + 4 * GAZE, 0); // gaze_tick = 0
@@ -311,6 +328,48 @@ impl Bridge {
             visible: self.get_f32(O_TEACH_VIS) > 0.5,
         })
     }
+
+    /// How Caine's body is (protocol v5 interior block), if Unity writes it.
+    pub fn read_interior(&self) -> Option<Interior> {
+        let off = self.get_u32(O_INTERIOR_OFF) as usize;
+        if off == 0 || off + INTERIOR_BYTES > self.mmap.len() {
+            return None;
+        }
+        Interior::decode(&self.mmap[off..off + INTERIOR_BYTES])
+    }
+}
+
+/// Interoception, written by Unity (protocol v5): how Caine's body is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Interior {
+    pub energy: f32,
+    pub pain: f32,
+    /// Bridge tick_counter when he last ate (0 = never).
+    pub last_eat_tick: u32,
+    /// Bumped once per meal: a change means he just ate.
+    pub eat_count: u32,
+    /// Bumped once per pain/startle event.
+    pub startle_count: u32,
+    pub hazard: f32,
+}
+
+impl Interior {
+    /// Decode an interior block (`INTERIOR_BYTES` long); None unless valid.
+    pub fn decode(b: &[u8]) -> Option<Interior> {
+        let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        if b.len() < INTERIOR_BYTES || u(0) != 1 {
+            return None;
+        }
+        Some(Interior {
+            energy: f(4),
+            pain: f(8),
+            last_eat_tick: u(12),
+            eat_count: u(16),
+            startle_count: u(20),
+            hazard: f(24),
+        })
+    }
 }
 
 impl Drop for Bridge {
@@ -318,5 +377,48 @@ impl Drop for Bridge {
         // clear alive flag on clean exit
         self.put_u32(O_FLAGS, 0);
         self.mmap.flush().ok();
+    }
+}
+
+#[cfg(test)]
+mod interior_tests {
+    use super::*;
+
+    #[test]
+    fn v4_offsets_unchanged_and_interior_appended() {
+        // every v4 header/control offset stays where it was
+        assert_eq!((O_MAGIC, O_PROTO, O_TICK, O_FLAGS), (0x00, 0x04, 0x08, 0x0C));
+        assert_eq!((O_NCOUNT, O_STRIDE, O_WBUF, O_SIMT, O_WDT), (0x10, 0x14, 0x18, 0x20, 0x24));
+        assert_eq!((O_SENS_OFF, O_SENS_VEC, O_SENS_AUD, O_SENS_EW, O_SENS_EH), (0x28, 0x2C, 0x30, 0x34, 0x38));
+        assert_eq!(O_MOTOR_OFF, 0x3C);
+        assert_eq!((O_COMMAND, O_TEACH_VALID, O_TEACH_TX, O_TEACH_TY, O_TEACH_VIS), (0x80, 0x84, 0x88, 0x8C, 0x90));
+        // motor region internals (v4)
+        assert_eq!(O_GAZE, 52);
+        assert_eq!(O_MIND, 72);
+        assert_eq!(MOTOR_BYTES, 88);
+        // the v5 header slot is free space in the v4 header, before control
+        assert!(O_INTERIOR_OFF >= O_MOTOR_OFF + 4 && O_INTERIOR_OFF + 4 <= HEADER_SIZE);
+        assert_eq!(O_INTERIOR_OFF, 0x40);
+        assert_eq!(INTERIOR_BYTES, 32);
+        assert_eq!(PROTO, 5);
+    }
+
+    #[test]
+    fn interior_decodes_fields_at_their_offsets() {
+        let mut b = [0u8; INTERIOR_BYTES];
+        assert_eq!(Interior::decode(&b), None); // valid = 0
+        b[0..4].copy_from_slice(&1u32.to_le_bytes());
+        b[4..8].copy_from_slice(&0.75f32.to_le_bytes());
+        b[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+        b[12..16].copy_from_slice(&1234u32.to_le_bytes());
+        b[16..20].copy_from_slice(&7u32.to_le_bytes());
+        b[20..24].copy_from_slice(&3u32.to_le_bytes());
+        b[24..28].copy_from_slice(&0.25f32.to_le_bytes());
+        let i = Interior::decode(&b).expect("valid");
+        assert_eq!(
+            i,
+            Interior { energy: 0.75, pain: 0.5, last_eat_tick: 1234, eat_count: 7, startle_count: 3, hazard: 0.25 }
+        );
+        assert_eq!(Interior::decode(&b[..16]), None); // too short
     }
 }
