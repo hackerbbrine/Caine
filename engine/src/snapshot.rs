@@ -55,6 +55,10 @@ fn wslice<T: bytemuck::Pod>(w: &mut impl Write, s: &[T]) -> io::Result<()> {
     w.write_all(bytemuck::cast_slice(s))
 }
 
+/// Save atomically: the snapshot is written to `path.tmp` and synced, the
+/// current `path` (if any) is kept as `path.bak`, and only then is the new file
+/// renamed over `path`. A crash or kill at any point leaves `path` either the
+/// previous complete snapshot or the new complete one — never a truncated file.
 pub fn save(
     path: &str,
     n: u32,
@@ -66,8 +70,46 @@ pub fn save(
     state: &BrainState,
     regions: &[Region],
 ) -> io::Result<()> {
-    let f = std::fs::File::create(path)?;
-    let mut w = io::BufWriter::new(f);
+    let tmp = format!("{path}.tmp");
+    let bak = format!("{path}.bak");
+    let written = (|| {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = io::BufWriter::new(f);
+        write_body(&mut w, n, seed, sc, type_id, positions, conn, state, regions)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Keep the previous snapshot as .bak without ever removing `path`: a hard
+    // link (or, where links aren't supported, a copy) of the old file.
+    if std::path::Path::new(path).exists() {
+        match std::fs::remove_file(&bak) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        if std::fs::hard_link(path, &bak).is_err() {
+            std::fs::copy(path, &bak)?;
+        }
+    }
+    // rename replaces an existing `path` in one step (MoveFileEx on Windows)
+    std::fs::rename(&tmp, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_body(
+    w: &mut impl Write,
+    n: u32,
+    seed: u64,
+    sc: &BrainScalars,
+    type_id: &[u32],
+    positions: &[[f32; 3]],
+    conn: &Connectivity,
+    state: &BrainState,
+    regions: &[Region],
+) -> io::Result<()> {
+    let mut w = w;
     let e = state.weight.len() as u32;
 
     wu32(&mut w, MAGIC)?;
@@ -113,87 +155,99 @@ pub fn save(
     // v5 trailer: receptor-based synapses
     wu32(&mut w, sc.receptor_mode as u32)?;
     wslice(&mut w, &state.i_slow)?;
-    w.flush()?;
-    Ok(())
+    w.flush()
 }
 
-// ── reader over an in-memory byte buffer ─────────────────────────────────────
+// ── bounds-checked reader over an in-memory byte buffer ──────────────────────
+// Every read returns an `io::Error` (InvalidData) on a short or corrupt file
+// instead of panicking. Reads are byte-wise, so nothing depends on alignment
+// (the v5 trailer follows variable-length region names).
+fn corrupt(what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("corrupt snapshot: {what}"))
+}
+
 struct Cur<'a> {
     b: &'a [u8],
     p: usize,
 }
 impl<'a> Cur<'a> {
-    fn u32(&mut self) -> u32 {
-        let v = u32::from_le_bytes(self.b[self.p..self.p + 4].try_into().unwrap());
-        self.p += 4;
-        v
+    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
+        let end = self
+            .p
+            .checked_add(len)
+            .filter(|&end| end <= self.b.len())
+            .ok_or_else(|| corrupt(format!("truncated at byte {} (need {len} more)", self.p)))?;
+        let out = &self.b[self.p..end];
+        self.p = end;
+        Ok(out)
     }
-    fn u64(&mut self) -> u64 {
-        let v = u64::from_le_bytes(self.b[self.p..self.p + 8].try_into().unwrap());
-        self.p += 8;
-        v
+    fn words(&mut self, n: usize, size: usize) -> io::Result<&'a [u8]> {
+        let len = n.checked_mul(size).ok_or_else(|| corrupt("length overflow"))?;
+        self.take(len)
     }
-    fn f32(&mut self) -> f32 {
-        f32::from_bits(self.u32())
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn vec_u32(&mut self, n: usize) -> Vec<u32> {
-        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 4]).to_vec();
-        self.p += n * 4;
-        out
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    fn vec_f32(&mut self, n: usize) -> Vec<f32> {
-        // byte-wise, not cast_slice: the v5 trailer follows the variable-length
-        // region names, so it need not be 4-byte aligned in the buffer
-        let out = self.b[self.p..self.p + n * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        self.p += n * 4;
-        out
+    fn f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
     }
-    fn vec_pos(&mut self, n: usize) -> Vec<[f32; 3]> {
-        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 12]).to_vec();
-        self.p += n * 12;
-        out
+    fn vec_u32(&mut self, n: usize) -> io::Result<Vec<u32>> {
+        let b = self.words(n, 4)?;
+        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+    fn vec_f32(&mut self, n: usize) -> io::Result<Vec<f32>> {
+        let b = self.words(n, 4)?;
+        Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+    fn vec_pos(&mut self, n: usize) -> io::Result<Vec<[f32; 3]>> {
+        let f = self.vec_f32(n.checked_mul(3).ok_or_else(|| corrupt("length overflow"))?)?;
+        Ok(f.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
     }
 }
 
 pub fn load(path: &str) -> io::Result<Snapshot> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-    let mut c = Cur { b: &bytes, p: 0 };
+    parse(&bytes)
+}
 
-    if c.u32() != MAGIC {
+fn parse(bytes: &[u8]) -> io::Result<Snapshot> {
+    let mut c = Cur { b: bytes, p: 0 };
+
+    if c.u32()? != MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot magic"));
     }
-    let ver = c.u32();
+    let ver = c.u32()?;
     if ver == 0 || ver > VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("snapshot version {ver}, this engine reads 1..={VERSION}"),
         ));
     }
-    let n = c.u32();
-    let e = c.u32();
-    let seed = c.u64();
+    let n = c.u32()?;
+    let e = c.u32()?;
+    let seed = c.u64()?;
 
-    let dt = c.f32();
-    let syn_scale = c.f32();
-    let tau_syn = c.f32();
-    let tau_ou = c.f32();
-    let bg_mu = c.f32();
-    let bg_sigma = c.f32();
-    let tau_pre = c.f32();
-    let tau_post = c.f32();
-    let tau_elig = c.f32();
-    let a_plus = c.f32();
-    let a_minus = c.f32();
-    let lr = c.f32();
-    let w_max = c.f32();
-    let plastic = c.u32() != 0;
-    let (std_u, std_tau_rec) = if ver >= 2 { (c.f32(), c.f32()) } else { (0.0, 200.0) };
+    let dt = c.f32()?;
+    let syn_scale = c.f32()?;
+    let tau_syn = c.f32()?;
+    let tau_ou = c.f32()?;
+    let bg_mu = c.f32()?;
+    let bg_sigma = c.f32()?;
+    let tau_pre = c.f32()?;
+    let tau_post = c.f32()?;
+    let tau_elig = c.f32()?;
+    let a_plus = c.f32()?;
+    let a_minus = c.f32()?;
+    let lr = c.f32()?;
+    let w_max = c.f32()?;
+    let plastic = c.u32()? != 0;
+    let (std_u, std_tau_rec) = if ver >= 2 { (c.f32()?, c.f32()?) } else { (0.0, 200.0) };
     // pre-v3 brains have no memory cells, so this value never touched them
-    let tau_syn_slow = if ver >= 3 { c.f32() } else { 120.0 };
+    let tau_syn_slow = if ver >= 3 { c.f32()? } else { 120.0 };
     let scalars = BrainScalars {
         dt, syn_scale, tau_syn, tau_syn_slow, tau_ou, bg_mu, bg_sigma,
         plastic, tau_pre, tau_post, tau_elig, a_plus, a_minus, lr, w_max,
@@ -203,39 +257,59 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
 
     let nn = n as usize;
     let ee = e as usize;
-    let type_id = c.vec_u32(nn);
-    let positions = c.vec_pos(nn);
-    let offsets = c.vec_u32(nn + 1);
-    let pre_index = c.vec_u32(ee);
-    let v = c.vec_f32(nn);
-    let u = c.vec_f32(nn);
-    let i_syn = c.vec_f32(nn);
-    let i_bg = c.vec_f32(nn);
-    let rng_state = c.vec_u32(nn);
-    let spike = c.vec_u32(nn);
-    let weight = c.vec_f32(ee);
-    let pre_trace = c.vec_f32(nn);
-    let post_trace = c.vec_f32(nn);
-    let elig = c.vec_f32(ee);
-    let syn_res = if ver >= 2 { c.vec_f32(nn) } else { vec![1.0f32; nn] };
-    let plastic_mask = if ver >= 4 { c.vec_f32(ee) } else { vec![1.0f32; ee] };
+    let type_id = c.vec_u32(nn)?;
+    let positions = c.vec_pos(nn)?;
+    let offsets = c.vec_u32(nn + 1)?;
+    let pre_index = c.vec_u32(ee)?;
+    let v = c.vec_f32(nn)?;
+    let u = c.vec_f32(nn)?;
+    let i_syn = c.vec_f32(nn)?;
+    let i_bg = c.vec_f32(nn)?;
+    let rng_state = c.vec_u32(nn)?;
+    let spike = c.vec_u32(nn)?;
+    let weight = c.vec_f32(ee)?;
+    let pre_trace = c.vec_f32(nn)?;
+    let post_trace = c.vec_f32(nn)?;
+    let elig = c.vec_f32(ee)?;
+    let syn_res = if ver >= 2 { c.vec_f32(nn)? } else { vec![1.0f32; nn] };
+    let plastic_mask = if ver >= 4 { c.vec_f32(ee)? } else { vec![1.0f32; ee] };
     let mut regions = Vec::new();
     if ver >= 4 {
-        for _ in 0..c.u32() {
-            let len = c.u32() as usize;
-            let name = String::from_utf8_lossy(&bytes[c.p..c.p + len]).into_owned();
-            c.p += len;
-            let (lo, hi) = (c.u32() as usize, c.u32() as usize);
+        for _ in 0..c.u32()? {
+            let len = c.u32()? as usize;
+            let name = String::from_utf8_lossy(c.take(len)?).into_owned();
+            let (lo, hi) = (c.u32()? as usize, c.u32()? as usize);
             regions.push(Region { name, range: lo..hi });
         }
     }
     let mut scalars = scalars;
     let i_slow = if ver >= 5 {
-        scalars.receptor_mode = c.u32() != 0;
-        c.vec_f32(nn)
+        scalars.receptor_mode = c.u32()? != 0;
+        c.vec_f32(nn)?
     } else {
         vec![0.0f32; nn]
     };
+    if c.p != bytes.len() {
+        return Err(corrupt(format!("{} unexpected trailing bytes", bytes.len() - c.p)));
+    }
+
+    // Structural checks, so a damaged-but-full-length file is an error here
+    // rather than a panic or an out-of-bounds GPU read later.
+    if let Some(&t) = type_id.iter().find(|&&t| t > crate::brain::T_FS_MEM) {
+        return Err(corrupt(format!("unknown neuron type {t}")));
+    }
+    if offsets[0] != 0
+        || offsets.windows(2).any(|w| w[0] > w[1])
+        || offsets[nn] as usize > ee
+    {
+        return Err(corrupt("synapse offsets are not a valid CSC index"));
+    }
+    if pre_index.iter().any(|&p| p as usize >= nn.max(1)) {
+        return Err(corrupt("presynaptic index out of range"));
+    }
+    if regions.iter().any(|r| r.range.start > r.range.end || r.range.end > nn) {
+        return Err(corrupt("region range out of bounds"));
+    }
 
     let state = BrainState {
         v, u, i_syn, i_slow, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig,
@@ -431,6 +505,62 @@ mod tests {
         assert_eq!(s.state.i_syn, state.i_syn);
         assert_eq!(s.state.plastic_mask, state.plastic_mask);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncated_or_corrupt_files_are_errors_not_panics() {
+        let (n, sc, type_id, positions, conn, state) = sample();
+        let path = std::env::temp_dir().join("caine_snap_trunc.bin");
+        let path = path.to_string_lossy().to_string();
+        let regions = vec![Region { name: "eye".into(), range: 0..2 }];
+        save(&path, n, 1, &sc, &type_id, &positions, &conn, &state, &regions).unwrap();
+        let full = std::fs::read(&path).unwrap();
+        // every possible truncation point — what a kill mid-write leaves behind
+        for cut in 0..full.len() {
+            assert!(parse(&full[..cut]).is_err(), "a file cut at byte {cut} must not load");
+        }
+        assert!(parse(&full).is_ok());
+        // trailing garbage
+        let mut long = full.clone();
+        long.push(0);
+        assert!(parse(&long).is_err());
+        // full length, damaged contents: an offset beyond the synapse count
+        let header = 4 + 4 + 4 + 4 + 8 + 13 * 4 + 4 + 12; // through tau_syn_slow
+        let offsets_at = header + n as usize * 4 + n as usize * 12;
+        let mut bad = full.clone();
+        bad[offsets_at + 4..offsets_at + 8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(parse(&bad).is_err());
+        // a region that runs past the brain
+        let mut bad = full.clone();
+        let at = full.len() - 4 - n as usize * 4 - 4; // regions[0].range.end
+        bad[at..at + 4].copy_from_slice(&(n + 1).to_le_bytes());
+        assert!(parse(&bad).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_is_atomic_and_keeps_a_backup() {
+        let (n, mut sc, type_id, positions, conn, state) = sample();
+        let dir = std::env::temp_dir().join(format!("caine_snap_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mind.bin").to_string_lossy().to_string();
+        let (tmp, bak) = (format!("{path}.tmp"), format!("{path}.bak"));
+
+        save(&path, n, 1, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
+        assert!(!std::path::Path::new(&tmp).exists(), "no .tmp left behind");
+        assert!(!std::path::Path::new(&bak).exists(), "nothing to back up on the first save");
+
+        sc.std_u = 0.1; // a second, different save
+        save(&path, n, 2, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
+        assert!(!std::path::Path::new(&tmp).exists(), "no .tmp left behind");
+        assert_eq!(load(&path).unwrap().seed, 2, "the new snapshot is in place");
+        assert_eq!(load(&bak).unwrap().seed, 1, "the previous one is kept as .bak");
+
+        // a save that cannot complete leaves the current file untouched
+        std::fs::create_dir_all(&tmp).unwrap(); // a directory where .tmp would go
+        assert!(save(&path, n, 3, &sc, &type_id, &positions, &conn, &state, &[]).is_err());
+        assert_eq!(load(&path).unwrap().seed, 2, "a failed save leaves the old snapshot intact");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
