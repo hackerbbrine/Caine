@@ -7,6 +7,13 @@
 // Caine's eyes currently see only the "CaineSees" layer (the ball) against
 // black: his visual brain was raised on a single bright target, and picking a
 // target out of a cluttered scene (salience) is a later milestone.
+//
+// The arena (roadmap B4): glowing food that respawns around him (he eats one by
+// holding it in the centre of his view, close, for ~1 s), a crackling electric
+// hazard that hurts to near or face, and his interior (energy, pain, startle)
+// sent to the engine as interoception (bridge v5). Food and hazard are kept OFF
+// his eye layer by default — his vision takes any bright blob for the target —
+// toggle with the Caine/Arena menu items or -caineFoodSeen / -caineHazardSeen.
 
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -105,6 +112,8 @@ namespace Caine
             gaze.target = ball.transform;
             player.ball = wander;
 
+            BuildArena(caine, jaw, sense, seesLayer);
+
             // Neuron visualizer
             var mat = new Material(Shader.Find("Caine/Points"));
             AssetDatabase.CreateAsset(mat, MatPath);
@@ -124,6 +133,115 @@ namespace Caine
             Debug.Log(ok
                 ? "[builder] done — saved " + ScenePath
                 : "[builder] FAILED to save scene");
+        }
+
+        // --- the arena (B4): food, a hazard, his interior ----------------------
+
+        const string PrefFoodSeen = "Caine.Arena.FoodOnEyeLayer";
+        const string PrefHazardSeen = "Caine.Arena.HazardOnEyeLayer";
+        const string MenuFoodSeen = "Caine/Arena: Food Visible To Caine";
+        const string MenuHazardSeen = "Caine/Arena: Hazard Visible To Caine";
+        const int FoodCount = 6;
+
+        /// Put food on Caine's eye layer (off by default: his vision treats any
+        /// bright blob as the target until salience lands).
+        public static bool FoodOnEyeLayer =>
+            EditorPrefs.GetBool(PrefFoodSeen, false) || HasArg("-caineFoodSeen");
+        /// Same for the hazard's arcs and disc.
+        public static bool HazardOnEyeLayer =>
+            EditorPrefs.GetBool(PrefHazardSeen, false) || HasArg("-caineHazardSeen");
+
+        [MenuItem(MenuFoodSeen)]
+        static void ToggleFoodSeen() => EditorPrefs.SetBool(PrefFoodSeen, !EditorPrefs.GetBool(PrefFoodSeen, false));
+        [MenuItem(MenuFoodSeen, true)]
+        static bool ToggleFoodSeenCheck() { Menu.SetChecked(MenuFoodSeen, EditorPrefs.GetBool(PrefFoodSeen, false)); return true; }
+        [MenuItem(MenuHazardSeen)]
+        static void ToggleHazardSeen() => EditorPrefs.SetBool(PrefHazardSeen, !EditorPrefs.GetBool(PrefHazardSeen, false));
+        [MenuItem(MenuHazardSeen, true)]
+        static bool ToggleHazardSeenCheck() { Menu.SetChecked(MenuHazardSeen, EditorPrefs.GetBool(PrefHazardSeen, false)); return true; }
+
+        static bool HasArg(string a) => System.Array.IndexOf(System.Environment.GetCommandLineArgs(), a) >= 0;
+
+        static void BuildArena(GameObject caine, GameObject jaw, CaineSenseWriter sense, int seesLayer)
+        {
+            var interior = caine.AddComponent<CaineInterior>();
+            interior.bodyRenderer = jaw.GetComponent<Renderer>();
+            jaw.GetComponent<Renderer>().sharedMaterial =
+                new Material(jaw.GetComponent<Renderer>().sharedMaterial) { color = new Color(0.85f, 0.15f, 0.2f) };
+
+            var eating = caine.AddComponent<CaineEating>();
+            eating.leftEye = sense.leftEye;
+            eating.rightEye = sense.rightEye;
+            eating.interior = interior;
+            eating.jaw = jaw.transform;
+
+            // The hazard: off to his left-front, out of reach where he starts
+            // (~5.8 units), close enough to face.
+            var hz = new GameObject("Hazard_Electric");
+            hz.transform.position = new Vector3(-5f, 0f, 3f);
+            var disc = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            disc.name = "ScorchedDisc";
+            Object.DestroyImmediate(disc.GetComponent<Collider>());
+            disc.transform.SetParent(hz.transform, false);
+            disc.transform.localPosition = new Vector3(0f, 0.02f, 0f);
+            disc.transform.localScale = new Vector3(3f, 0.02f, 3f); // radius 1.5
+            disc.GetComponent<Renderer>().sharedMaterial =
+                new Material(Shader.Find("Unlit/Color")) { color = new Color(0.08f, 0.12f, 0.3f) };
+            var hazard = hz.AddComponent<CaineHazard>();
+            hazard.victim = interior;
+            hazard.eye = sense.leftEye;
+            hazard.radius = 1.5f;
+            if (HazardOnEyeLayer) { hz.layer = seesLayer; disc.layer = seesLayer; }
+
+            // Food: small glowing fruit/candy, scattered around him at Play.
+            var spawnerGo = new GameObject("Food");
+            var spawner = spawnerGo.AddComponent<CaineFoodSpawner>();
+            spawner.around = caine.transform;
+            Color[] candy =
+            {
+                new Color(1f, 0.35f, 0.6f), new Color(1f, 0.6f, 0.15f), new Color(0.55f, 1f, 0.3f),
+                new Color(0.3f, 0.9f, 1f), new Color(0.85f, 0.45f, 1f), new Color(1f, 0.9f, 0.3f),
+            };
+            for (int i = 0; i < FoodCount; i++)
+            {
+                float a = i * 2f * Mathf.PI / FoodCount;
+                var pos = caine.transform.position + new Vector3(Mathf.Cos(a) * 4f, 0f, Mathf.Sin(a) * 4f);
+                MakeFood("Food_" + i, spawnerGo.transform, pos, candy[i % candy.Length],
+                         FoodOnEyeLayer ? seesLayer : 0);
+            }
+            Debug.Log($"[builder] arena: {FoodCount} food (on eye layer: {FoodOnEyeLayer}), " +
+                      $"1 hazard (on eye layer: {HazardOnEyeLayer})");
+        }
+
+        static void MakeFood(string name, Transform parent, Vector3 pos, Color c, int layer)
+        {
+            var f = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            f.name = name;
+            f.layer = layer;
+            f.transform.SetParent(parent, false);
+            f.transform.position = pos;
+            f.transform.localScale = Vector3.one * 0.45f;
+            f.GetComponent<SphereCollider>().isTrigger = true; // nothing bumps into it
+            f.GetComponent<Renderer>().sharedMaterial = new Material(Shader.Find("Unlit/Color")) { color = c };
+            // a little leaf/stem so it reads as fruit-candy, not a ball
+            var leaf = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            leaf.name = "Leaf";
+            leaf.layer = layer;
+            Object.DestroyImmediate(leaf.GetComponent<Collider>());
+            leaf.transform.SetParent(f.transform, false);
+            leaf.transform.localPosition = new Vector3(0.15f, 0.55f, 0f);
+            leaf.transform.localRotation = Quaternion.Euler(0f, 0f, 35f);
+            leaf.transform.localScale = new Vector3(0.45f, 0.12f, 0.25f);
+            leaf.GetComponent<Renderer>().sharedMaterial =
+                new Material(Shader.Find("Unlit/Color")) { color = new Color(0.2f, 0.75f, 0.3f) };
+            var glow = new GameObject("Glow");
+            glow.transform.SetParent(f.transform, false);
+            var l = glow.AddComponent<Light>();
+            l.type = LightType.Point;
+            l.color = c;
+            l.range = 2.5f;
+            l.intensity = 1.5f;
+            f.AddComponent<CaineFood>();
         }
 
         static void CreateProp(string name, Vector3 pos, Color c)
