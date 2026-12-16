@@ -1,8 +1,10 @@
-// Caine Engine ↔ Unity shared-memory bridge client (protocol v3).
+// Caine Engine ↔ Unity shared-memory bridge client (protocol v4).
 // File-backed mmap at %TEMP%/caine_bridge.shm. See docs/UNITY_INTEGRATION.md.
 //   - activity (engine→Unity): double-buffered, newest-wins by write_buffer_index
 //   - sensory region (Unity→engine): write senses, set valid=1
-//   - motor region  (engine→Unity): motor_tick, activation[6], pressed[6]
+//   - teacher block (Unity→engine, v4): where the target really is (tutor only)
+//   - motor region  (engine→Unity): motor_tick, activation[6], pressed[6],
+//                                   gaze[4], gaze_tick (v4)
 
 using System;
 using System.IO;
@@ -23,6 +25,7 @@ namespace Caine
     public sealed class CaineBridge : IDisposable
     {
         public const int CONTROLS = 6; // forward, back, left, right, up, down
+        public const int GAZE = 4;     // left, right, up, down (eye/head turns)
         const int HEADER = 128, CONTROL = 64, REC = 20;
         const uint MAGIC = 0x4341494E; // "CAIN"
 
@@ -31,7 +34,8 @@ namespace Caine
                    O_WBUF = 0x18, O_SIMT = 0x20,
                    O_SENS_OFF = 0x28, O_SENS_VEC = 0x2C, O_SENS_AUD = 0x30,
                    O_SENS_EW = 0x34, O_SENS_EH = 0x38, O_MOTOR_OFF = 0x3C,
-                   O_COMMAND = 0x80;
+                   O_COMMAND = 0x80, O_PROTO = 0x04,
+                   O_TEACH_VALID = 0x84, O_TEACH_TX = 0x88, O_TEACH_TY = 0x8C, O_TEACH_VIS = 0x90;
 
         public const uint CMD_NONE = 0, CMD_PAUSE = 1, CMD_RESUME = 2, CMD_RESET = 3;
 
@@ -46,6 +50,8 @@ namespace Caine
         public int EyeH { get; private set; }
         public uint Tick { get; private set; }
         public uint MotorTick { get; private set; }
+        public uint GazeTick { get; private set; }
+        public uint Protocol { get; private set; }
         public float SimTimeMs { get; private set; }
         public bool EngineAlive { get; private set; }
         public bool IsOpen => _acc != null;
@@ -65,6 +71,8 @@ namespace Caine
 
             if (_acc.ReadUInt32(0x00) != MAGIC) { Debug.LogWarning("[Caine] bad magic"); Close(); return false; }
 
+            Protocol = _acc.ReadUInt32(O_PROTO);
+            EngineAlive = (_acc.ReadUInt32(O_FLAGS) & 1) != 0;
             NeuronCount = (int)_acc.ReadUInt32(O_NCOUNT);
             SenseVecN = (int)_acc.ReadUInt32(O_SENS_VEC);
             AudioSamples = (int)_acc.ReadUInt32(O_SENS_AUD);
@@ -74,7 +82,8 @@ namespace Caine
             _act1 = _act0 + (long)NeuronCount * REC;
             _sensOff = _acc.ReadUInt32(O_SENS_OFF);
             _motorOff = _acc.ReadUInt32(O_MOTOR_OFF);
-            Debug.Log($"[Caine] bridge open: {NeuronCount} neurons, eyes {EyeW}x{EyeH}, " +
+            GazeTick = _acc.ReadUInt32(_motorOff + 4 + 8L * CONTROLS + 4L * GAZE);
+            Debug.Log($"[Caine] bridge open (protocol v{Protocol}): {NeuronCount} neurons, eyes {EyeW}x{EyeH}, " +
                       $"audio {AudioSamples}, sense_vec {SenseVecN}");
             return true;
         }
@@ -133,6 +142,31 @@ namespace Caine
             bool isNew = mt != MotorTick;
             MotorTick = mt;
             return isNew;
+        }
+
+        /// Read the latest gaze decision (gaze must be length 4: left, right,
+        /// up, down). Returns true once per new decision (protocol v4).
+        public bool ReadGaze(float[] gaze)
+        {
+            if (_acc == null || Protocol < 4) return false;
+            long g = _motorOff + 4 + 8L * CONTROLS;
+            uint tick = _acc.ReadUInt32(g + 4L * GAZE);
+            if (tick == GazeTick) return false;
+            _acc.ReadArray(g, gaze, 0, GAZE);
+            GazeTick = tick;
+            return true;
+        }
+
+        /// Tell the engine's tutor where the target really is: its offset from
+        /// the centre of gaze in [-1,1] field-of-view units (+x right, +y up),
+        /// and whether Caine could see it. Never shown to the brain itself.
+        public void WriteTeacher(float tx, float ty, bool visible)
+        {
+            if (_acc == null || Protocol < 4) return;
+            _acc.Write(O_TEACH_TX, tx);
+            _acc.Write(O_TEACH_TY, ty);
+            _acc.Write(O_TEACH_VIS, visible ? 1f : 0f);
+            _acc.Write(O_TEACH_VALID, (uint)1);
         }
 
         public void SendCommand(uint cmd) => _acc?.Write(O_COMMAND, cmd);

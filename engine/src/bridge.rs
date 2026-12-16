@@ -9,7 +9,14 @@
 //!   0x28 u32 sensory_region_offset  0x2C u32 sense_vec_floats
 //!   0x30 u32 audio_samples          0x34 u32 eye_w   0x38 u32 eye_h
 //!   0x3C u32 motor_region_offset
-//!   0x80 u32 command (Unity→engine)   0x84 f32[8] params
+//!   0x80 u32 command (Unity→engine)
+//!   0x84 teacher block (Unity→engine, protocol v4): where the target really
+//!        is, for the tutor and for logging — never shown to the brain:
+//!        0x84 u32 teacher_valid (1 = fields below are current)
+//!        0x88 f32 tx  0x8C f32 ty  (target offset from the centre of gaze,
+//!                                   [-1,1] across the eye's field of view;
+//!                                   +x right, +y up)
+//!        0x90 f32 visible (1 = in view and unoccluded)
 //!   activity buffer 0, then activity buffer 1 (neuron_count records each)
 //!   sensory region (Unity→engine, protocol v2):
 //!     +0  u32 valid (Unity sets 1 when fresh; engine reads & clears)
@@ -20,6 +27,10 @@
 //!     +0  u32 motor_tick (engine bumps each publish)
 //!     +4  f32 activation[6]   (0..1 per control: fwd,back,left,right,up,down)
 //!     +28 u32 pressed[6]      (1 when activation >= threshold)
+//!     +52 f32 gaze[4]         (protocol v4: 1 = make this gaze step now;
+//!                              left, right, up, down — eye/head turns, not flight)
+//!     +68 u32 gaze_tick       (bumped once per gaze decision; Unity applies
+//!                              one step per new tick)
 //!
 //! Sync is flag-based (newest-wins): engine writes the non-fresh buffer, then
 //! atomically flips write_buffer_index and bumps tick_counter. Unity always
@@ -33,7 +44,7 @@ use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
 pub const MAGIC: u32 = 0x4341_494E; // "CAIN"
-pub const PROTO: u32 = 3;
+pub const PROTO: u32 = 4;
 
 const HEADER_SIZE: usize = 128; // 0x80
 const CONTROL_SIZE: usize = 64;
@@ -56,9 +67,24 @@ const O_SENS_EW: usize = 0x34;
 const O_SENS_EH: usize = 0x38;
 const O_MOTOR_OFF: usize = 0x3C;
 const O_COMMAND: usize = 0x80;
+const O_TEACH_VALID: usize = 0x84;
+const O_TEACH_TX: usize = 0x88;
+const O_TEACH_TY: usize = 0x8C;
+const O_TEACH_VIS: usize = 0x90;
 
-/// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32).
-const MOTOR_BYTES: usize = 4 + 4 * N_CONTROLS + 4 * N_CONTROLS;
+/// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32)
+/// + gaze[4](f32) + gaze_tick(u32).
+const MOTOR_BYTES: usize = 4 + 4 * N_CONTROLS + 4 * N_CONTROLS + 4 * GAZE + 4;
+const O_GAZE: usize = 4 + 8 * N_CONTROLS; // within the motor region
+pub const GAZE: usize = 4;
+
+/// The tutor's view of the world, written by Unity (protocol v4).
+#[derive(Clone, Copy, Debug)]
+pub struct Teacher {
+    pub tx: f32,
+    pub ty: f32,
+    pub visible: bool,
+}
 
 pub const FLAG_ENGINE_ALIVE: u32 = 1 << 0;
 
@@ -153,8 +179,10 @@ impl Bridge {
         b.put_u32(O_SENS_EH, sens.eye_h as u32);
         b.put_u32(O_MOTOR_OFF, motor_off as u32);
         b.put_u32(O_COMMAND, CMD_NONE);
+        b.put_u32(O_TEACH_VALID, 0);
         b.put_u32(sens_off, 0); // senses not yet valid
         b.put_u32(motor_off, 0); // motor_tick = 0
+        b.put_u32(motor_off + O_GAZE + 4 * GAZE, 0); // gaze_tick = 0
         b.mmap.flush().ok();
 
         println!(
@@ -242,6 +270,28 @@ impl Bridge {
         }
         self.motor_tick = self.motor_tick.wrapping_add(1);
         self.put_u32(base, self.motor_tick); // publish last: marks frame complete
+    }
+
+    /// Publish one gaze decision (left, right, up, down; 1 = step that way).
+    pub fn publish_gaze(&mut self, gaze: &[f32; GAZE]) {
+        let base = self.motor_off + O_GAZE;
+        for (i, g) in gaze.iter().enumerate() {
+            self.put_f32(base + 4 * i, *g);
+        }
+        let tick = self.get_u32(base + 4 * GAZE).wrapping_add(1);
+        self.put_u32(base + 4 * GAZE, tick); // last: marks the decision complete
+    }
+
+    /// The tutor's view of the target, if Unity is writing it.
+    pub fn read_teacher(&self) -> Option<Teacher> {
+        if self.get_u32(O_TEACH_VALID) != 1 {
+            return None;
+        }
+        Some(Teacher {
+            tx: self.get_f32(O_TEACH_TX),
+            ty: self.get_f32(O_TEACH_TY),
+            visible: self.get_f32(O_TEACH_VIS) > 0.5,
+        })
     }
 }
 

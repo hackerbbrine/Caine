@@ -12,6 +12,9 @@ mod critic;
 mod gpu;
 mod memory;
 mod motor;
+mod circuit;
+mod life;
+mod mind;
 mod recall;
 mod rng;
 mod sensory;
@@ -47,6 +50,8 @@ struct Args {
     embody: bool,
     memtest: bool,
     recall: bool,
+    life: bool,
+    mind: bool,
     bench: bool,
     seed_override: Option<u64>,
     help: bool,
@@ -80,6 +85,8 @@ fn print_usage() {
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --memtest      working memory: a recurrent attractor holds a thought\n  \
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
+           --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
+           --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -113,6 +120,8 @@ fn parse_args() -> Args {
         embody: false,
         memtest: false,
         recall: false,
+        life: false,
+        mind: false,
         bench: false,
         seed_override: None,
         help: false,
@@ -133,6 +142,8 @@ fn parse_args() -> Args {
             "--embody" => a.embody = true,
             "--memtest" => a.memtest = true,
             "--recall" => a.recall = true,
+            "--life" => a.life = true,
+            "--mind" => a.mind = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
             "--load" => a.load = it.next(),
@@ -1580,7 +1591,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
     // reloaded later with `--embody --load <path>`.
     if let Some(path) = save {
         let state = brain.read_state();
-        match snapshot::save(path, n, brain_seed, &sc, &type_id, &positions, &conn, &state) {
+        match snapshot::save(path, n, brain_seed, &sc, &type_id, &positions, &conn, &state, &[]) {
             Ok(()) => {
                 let mb = std::fs::metadata(path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
                 println!("saved brain : {path} ({mb:.2} MB) — resume with --embody --load {path}");
@@ -1614,7 +1625,7 @@ fn snaptest(gpu: &Gpu, cfg: &Config) {
     let path = std::env::temp_dir().join("caine_snaptest.bin");
     let path = path.to_string_lossy().to_string();
     let state = a.read_state();
-    snapshot::save(&path, n, cfg.seed, &sc, &type_id, &positions, &conn, &state)
+    snapshot::save(&path, n, cfg.seed, &sc, &type_id, &positions, &conn, &state, &[])
         .expect("save");
     let file_mb = std::fs::metadata(&path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
     println!("saved {} ({:.2} MB, {} synapses)", path, file_mb, state.weight.len());
@@ -1965,8 +1976,16 @@ fn main() {
         memtest(&gpu, &cfg);
         return;
     }
+    if args.mind {
+        mind::run(&gpu, cfg.seed, args.load.as_deref(), args.save.as_deref(), args.ticks);
+        return;
+    }
+    if args.life {
+        life::experiment(&gpu, cfg.seed, args.load.as_deref(), args.save.as_deref());
+        return;
+    }
     if args.recall {
-        recall::experiment(&gpu, cfg.seed);
+        recall::experiment(&gpu, cfg.seed, args.save.as_deref());
         return;
     }
     if args.bench {
@@ -2220,7 +2239,7 @@ fn main() {
     // Persist the brain on clean exit (--save).
     if let Some(path) = args.save.as_deref() {
         let state = brain.read_state();
-        match snapshot::save(path, n as u32, seed, &scalars, &type_id, &positions, &conn, &state) {
+        match snapshot::save(path, n as u32, seed, &scalars, &type_id, &positions, &conn, &state, &[]) {
             Ok(()) => {
                 let mb = std::fs::metadata(path).map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
                 println!("saved brain : {path} ({mb:.1} MB)");

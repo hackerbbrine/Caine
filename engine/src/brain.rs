@@ -287,6 +287,7 @@ pub struct Brain {
 
     synapses: u32,
     plastic: bool,
+    u_rest: Vec<f32>, // boot recovery variable per neuron (b·v0), for clear_activity
 
     bind_group: wgpu::BindGroup,
     integrate: wgpu::ComputePipeline,
@@ -533,6 +534,7 @@ impl Brain {
             syn_res_buf,
             synapses: e as u32,
             plastic: sc.plastic,
+            u_rest: u0,
             bind_group,
             integrate,
             noise,
@@ -540,6 +542,29 @@ impl Brain {
             plasticity,
             traces,
         }
+    }
+
+    /// Return every neuron and synapse to its boot-time *activity* state —
+    /// resting voltage, no synaptic current or background drive, no spikes,
+    /// empty traces and eligibility, full transmitter resources — while keeping
+    /// everything the brain has *learned* (the weights) and its noise stream.
+    /// Like waking up with your skills intact and no thought in mind: a clean
+    /// way to start a "nothing has been seen" trial without the rebound burst
+    /// that strongly hyperpolarizing cells and releasing them would cause.
+    pub fn clear_activity(&self) {
+        let n = self.n as usize;
+        let e = self.synapses as usize;
+        let q = &self.queue;
+        let zn = vec![0.0f32; n];
+        q.write_buffer(&self.v_buf, 0, bytemuck::cast_slice(&vec![-65.0f32; n]));
+        q.write_buffer(&self.u_buf, 0, bytemuck::cast_slice(&self.u_rest));
+        q.write_buffer(&self.i_syn_buf, 0, bytemuck::cast_slice(&zn));
+        q.write_buffer(&self.i_bg_buf, 0, bytemuck::cast_slice(&zn));
+        q.write_buffer(&self.spike_buf, 0, bytemuck::cast_slice(&vec![0u32; n]));
+        q.write_buffer(&self.pre_trace_buf, 0, bytemuck::cast_slice(&zn));
+        q.write_buffer(&self.post_trace_buf, 0, bytemuck::cast_slice(&zn));
+        q.write_buffer(&self.elig_buf, 0, bytemuck::cast_slice(&vec![0.0f32; e]));
+        q.write_buffer(&self.syn_res_buf, 0, bytemuck::cast_slice(&vec![1.0f32; n]));
     }
 
     pub fn set_i_ext(&self, i_ext: &[f32]) {
@@ -723,6 +748,7 @@ impl Brain {
             post_trace: self.read_f32(&self.post_trace_buf, n),
             elig: self.read_f32(&self.elig_buf, e),
             syn_res: self.read_f32(&self.syn_res_buf, n),
+            plastic_mask: self.read_f32(&self.plastic_mask_buf, e),
         }
     }
 
@@ -740,6 +766,7 @@ impl Brain {
         q.write_buffer(&self.post_trace_buf, 0, bytemuck::cast_slice(&s.post_trace));
         q.write_buffer(&self.elig_buf, 0, bytemuck::cast_slice(&s.elig));
         q.write_buffer(&self.syn_res_buf, 0, bytemuck::cast_slice(&s.syn_res));
+        q.write_buffer(&self.plastic_mask_buf, 0, bytemuck::cast_slice(&s.plastic_mask));
     }
 }
 
@@ -756,4 +783,7 @@ pub struct BrainState {
     pub post_trace: Vec<f32>,
     pub elig: Vec<f32>,
     pub syn_res: Vec<f32>, // short-term-depression resources (all 1.0 when STD is off)
+    // Per-synapse learning-rate gain. Constant while running, but part of what
+    // the brain *is*: a resumed brain must keep its innate (frozen) wiring frozen.
+    pub plastic_mask: Vec<f32>,
 }

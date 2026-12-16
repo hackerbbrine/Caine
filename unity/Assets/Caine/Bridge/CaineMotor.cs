@@ -36,6 +36,7 @@ namespace Caine
                 if (_retry <= 0f) { _retry = 1f; _b.Open(); }
                 return;
             }
+            _b.Poll(); // refreshes EngineAlive (it is only read from the header)
             if (!_b.EngineAlive) { _b.Dispose(); _b = new CaineBridge(); return; }
 
             _b.ReadMotor(_act, _pressed);

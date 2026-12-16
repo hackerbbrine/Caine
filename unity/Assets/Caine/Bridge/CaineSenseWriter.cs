@@ -1,6 +1,11 @@
 // Writes Caine's senses into the engine each frame: two eye cameras → grayscale
 // retina images, a fan of raycasts → the sense vector. Audio is left silent for
 // now. See docs/UNITY_INTEGRATION.md.
+//
+// Each eye is rendered `supersample`× larger and box-averaged down to the
+// engine's tiny retina, so an object covers pixels smoothly (like light on
+// photoreceptors) instead of aliasing on/off. Rows are sent top row first —
+// the engine's convention (Unity textures start at the bottom).
 
 using UnityEngine;
 
@@ -14,12 +19,16 @@ namespace Caine
         public float rayRange = 50f;
         [Tooltip("Half-angle of the raycast fan, degrees.")]
         public float rayFanDeg = 60f;
+        [Tooltip("Render each eye this many times larger, then average down.")]
+        public int supersample = 4;
+        [Tooltip("What the eye cameras can see.")]
+        public LayerMask eyeMask = ~0;
 
         CaineBridge _b;
         RenderTexture _rtL, _rtR;
         Texture2D _tex;
         float[] _eyeL, _eyeR, _sense, _audio;
-        int _w, _h;
+        int _w, _h, _ss;
         float _retry;
 
         void Start()
@@ -37,13 +46,14 @@ namespace Caine
         {
             _w = Mathf.Max(1, _b.EyeW);
             _h = Mathf.Max(1, _b.EyeH);
-            _rtL = new RenderTexture(_w, _h, 16, RenderTextureFormat.ARGB32);
-            _rtR = new RenderTexture(_w, _h, 16, RenderTextureFormat.ARGB32);
+            _ss = Mathf.Max(1, supersample);
+            _rtL = new RenderTexture(_w * _ss, _h * _ss, 16, RenderTextureFormat.ARGB32);
+            _rtR = new RenderTexture(_w * _ss, _h * _ss, 16, RenderTextureFormat.ARGB32);
             _rtL.Create();
             _rtR.Create();
-            if (leftEye) { leftEye.targetTexture = _rtL; leftEye.enabled = false; }
-            if (rightEye) { rightEye.targetTexture = _rtR; rightEye.enabled = false; }
-            _tex = new Texture2D(_w, _h, TextureFormat.RGBA32, false);
+            if (leftEye) { leftEye.targetTexture = _rtL; leftEye.enabled = false; leftEye.cullingMask = eyeMask; }
+            if (rightEye) { rightEye.targetTexture = _rtR; rightEye.enabled = false; rightEye.cullingMask = eyeMask; }
+            _tex = new Texture2D(_w * _ss, _h * _ss, TextureFormat.RGBA32, false);
             _eyeL = new float[_w * _h];
             _eyeR = new float[_w * _h];
             _sense = new float[Mathf.Max(0, _b.SenseVecN)];
@@ -58,6 +68,7 @@ namespace Caine
                 if (_retry <= 0f) { _retry = 1f; TryOpen(); }
                 return;
             }
+            _b.Poll(); // refreshes EngineAlive (it is only read from the header)
             if (!_b.EngineAlive) { _b.Dispose(); _b = new CaineBridge(); return; }
 
             CaptureEye(leftEye, _rtL, _eyeL);
@@ -72,11 +83,23 @@ namespace Caine
             cam.Render();
             var prev = RenderTexture.active;
             RenderTexture.active = rt;
-            _tex.ReadPixels(new Rect(0, 0, _w, _h), 0, 0, false);
+            int W = _w * _ss, H = _h * _ss;
+            _tex.ReadPixels(new Rect(0, 0, W, H), 0, 0, false);
             RenderTexture.active = prev;
-            var px = _tex.GetPixels();
-            for (int i = 0; i < buf.Length && i < px.Length; i++)
-                buf[i] = px[i].grayscale; // [0,1]
+            var px = _tex.GetPixels(); // row 0 = bottom of the image
+            float inv = 1f / (_ss * _ss);
+            for (int y = 0; y < _h; y++)       // y = 0: top retina row
+            {
+                int sy0 = (_h - 1 - y) * _ss;  // its block of texture rows
+                for (int x = 0; x < _w; x++)
+                {
+                    float sum = 0f;
+                    for (int dy = 0; dy < _ss; dy++)
+                        for (int dx = 0; dx < _ss; dx++)
+                            sum += px[(sy0 + dy) * W + x * _ss + dx].grayscale;
+                    buf[y * _w + x] = sum * inv; // [0,1]
+                }
+            }
         }
 
         void FillSenseVector(float[] buf)

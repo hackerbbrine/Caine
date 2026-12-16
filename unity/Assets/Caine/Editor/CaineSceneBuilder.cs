@@ -1,7 +1,12 @@
 // Builds the Caine demo scene from code so it can be assembled headless via
 //   Unity -batchmode -quit -executeMethod Caine.CaineSceneBuilder.Build
 // Floating-jaw body (Ringmaster), two eye cameras (binocular), a small world to
-// see, and the neuron point-cloud visualizer — all wired to the engine bridge.
+// see, a ball for Caine to look at, a walk-in player, and the neuron point-cloud
+// visualizer — all wired to the engine bridge.
+//
+// Caine's eyes currently see only the "CaineSees" layer (the ball) against
+// black: his visual brain was raised on a single bright target, and picking a
+// target out of a cluttered scene (salience) is a later milestone.
 
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -35,6 +40,8 @@ namespace Caine
             cam.transform.rotation = Quaternion.Euler(20f, 0f, 0f);
             cam.backgroundColor = new Color(0.02f, 0.02f, 0.05f);
             cam.clearFlags = CameraClearFlags.SolidColor;
+            var player = camGo.AddComponent<CainePlayer>();
+            int seesLayer = EnsureLayer("CaineSees");
 
             // Floor
             var floor = GameObject.CreatePrimitive(PrimitiveType.Plane);
@@ -55,8 +62,11 @@ namespace Caine
             body.linearDamping = 1.5f;
             body.angularDamping = 2f;
             var motor = caine.AddComponent<CaineMotor>();
+            motor.faceMotion = false; // the gaze owns the head's rotation
             var sense = caine.AddComponent<CaineSenseWriter>();
+            sense.eyeMask = 1 << seesLayer;
             caine.AddComponent<CaineStatus>();
+            var gaze = caine.AddComponent<CaineGaze>();
 
             var jaw = GameObject.CreatePrimitive(PrimitiveType.Cube);
             jaw.name = "Jaw";
@@ -67,9 +77,31 @@ namespace Caine
             var eyeL = MakeEye("EyeL_mesh", caine.transform, new Vector3(-0.35f, 0.25f, 0.2f));
             var eyeR = MakeEye("EyeR_mesh", caine.transform, new Vector3(0.35f, 0.25f, 0.2f));
 
-            sense.leftEye = MakeEyeCam("EyeCamL", caine.transform, new Vector3(-0.35f, 0.25f, 0.4f));
-            sense.rightEye = MakeEyeCam("EyeCamR", caine.transform, new Vector3(0.35f, 0.25f, 0.4f));
+            // The eyes converge (toe in) on a point ~3.9 units ahead, as real eyes
+            // verge on what they look at; a ball at 6 units then has the small
+            // uncrossed disparity (+0.08 of the half field, right eye vs left) the
+            // engine's visual brain was raised with.
+            const float verge = 3.9f;
+            float toe = Mathf.Atan2(0.35f, verge) * Mathf.Rad2Deg;
+            sense.leftEye = MakeEyeCam("EyeCamL", caine.transform, new Vector3(-0.35f, 0.25f, 0.4f), toe);
+            sense.rightEye = MakeEyeCam("EyeCamR", caine.transform, new Vector3(0.35f, 0.25f, 0.4f), -toe);
             motor.force = 12f;
+
+            // The ball: bright, unlit, on the layer Caine's eyes see. Big enough to
+            // cover ~3 of his 9 retina rows at 6 units, like the engine's target.
+            var ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            ball.name = "Ball";
+            ball.layer = seesLayer;
+            ball.transform.localScale = Vector3.one * 2.2f;
+            ball.transform.position = new Vector3(0f, 2.5f, 6f);
+            var br = ball.GetComponent<Renderer>();
+            br.sharedMaterial = new Material(Shader.Find("Unlit/Color")) { color = Color.white };
+            var wander = ball.AddComponent<CaineTarget>();
+            wander.around = caine.transform;
+            wander.distance = 6f;
+            gaze.eye = sense.leftEye;
+            gaze.target = ball.transform;
+            player.ball = wander;
 
             // Neuron visualizer
             var mat = new Material(Shader.Find("Caine/Points"));
@@ -112,12 +144,33 @@ namespace Caine
             return e;
         }
 
-        static Camera MakeEyeCam(string name, Transform parent, Vector3 lp)
+        // Add a named user layer to the project (TagManager) if it isn't there.
+        static int EnsureLayer(string name)
+        {
+            var tm = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/TagManager.asset")[0]);
+            var layers = tm.FindProperty("layers");
+            for (int i = 8; i < layers.arraySize; i++)
+                if (layers.GetArrayElementAtIndex(i).stringValue == name) return i;
+            for (int i = 8; i < layers.arraySize; i++)
+            {
+                var p = layers.GetArrayElementAtIndex(i);
+                if (string.IsNullOrEmpty(p.stringValue))
+                {
+                    p.stringValue = name;
+                    tm.ApplyModifiedProperties();
+                    return i;
+                }
+            }
+            Debug.LogError("[builder] no free layer for " + name);
+            return 0;
+        }
+
+        static Camera MakeEyeCam(string name, Transform parent, Vector3 lp, float yawDeg)
         {
             var go = new GameObject(name);
             go.transform.SetParent(parent, false);
             go.transform.localPosition = lp;
-            go.transform.localRotation = Quaternion.identity;
+            go.transform.localRotation = Quaternion.Euler(0f, yawDeg, 0f);
             var c = go.AddComponent<Camera>();
             c.fieldOfView = 70f;
             c.nearClipPlane = 0.1f;

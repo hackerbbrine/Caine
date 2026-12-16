@@ -3,14 +3,18 @@
 //! Flat little-endian binary; no external format deps.
 
 use crate::brain::{BrainScalars, BrainState, Connectivity};
+use crate::circuit::Region;
 use std::io::{self, Read, Write};
 
 const MAGIC: u32 = 0x5053_4e43; // "CNSP"
 // v2 adds short-term depression (std_u, std_tau_rec + per-neuron resources).
 // v3 adds tau_syn_slow (synaptic decay of memory cells, types 2/3).
-// Older files still load exactly as they ran: they have no memory cells, and v1
-// files have STD off with full resources.
-const VERSION: u32 = 3;
+// v4 adds the per-synapse learning-rate mask and the region map (named neuron
+// ranges of an assembled brain).
+// Older files still load exactly as they ran: they have no memory cells, v1
+// files have STD off with full resources, and pre-v4 files learn everywhere at
+// the global rate (mask all 1) with no named regions.
+const VERSION: u32 = 4;
 
 /// Everything needed to reconstruct a running brain.
 pub struct Snapshot {
@@ -22,6 +26,7 @@ pub struct Snapshot {
     pub offsets: Vec<u32>,
     pub pre_index: Vec<u32>,
     pub state: BrainState,
+    pub regions: Vec<Region>,
 }
 
 impl Snapshot {
@@ -56,6 +61,7 @@ pub fn save(
     positions: &[[f32; 3]],
     conn: &Connectivity,
     state: &BrainState,
+    regions: &[Region],
 ) -> io::Result<()> {
     let f = std::fs::File::create(path)?;
     let mut w = io::BufWriter::new(f);
@@ -93,6 +99,14 @@ pub fn save(
     wslice(&mut w, &state.post_trace)?;
     wslice(&mut w, &state.elig)?;
     wslice(&mut w, &state.syn_res)?;
+    wslice(&mut w, &state.plastic_mask)?;
+    wu32(&mut w, regions.len() as u32)?;
+    for r in regions {
+        wu32(&mut w, r.name.len() as u32)?;
+        w.write_all(r.name.as_bytes())?;
+        wu32(&mut w, r.range.start as u32)?;
+        wu32(&mut w, r.range.end as u32)?;
+    }
     w.flush()?;
     Ok(())
 }
@@ -192,11 +206,23 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
     let post_trace = c.vec_f32(nn);
     let elig = c.vec_f32(ee);
     let syn_res = if ver >= 2 { c.vec_f32(nn) } else { vec![1.0f32; nn] };
+    let plastic_mask = if ver >= 4 { c.vec_f32(ee) } else { vec![1.0f32; ee] };
+    let mut regions = Vec::new();
+    if ver >= 4 {
+        for _ in 0..c.u32() {
+            let len = c.u32() as usize;
+            let name = String::from_utf8_lossy(&bytes[c.p..c.p + len]).into_owned();
+            c.p += len;
+            let (lo, hi) = (c.u32() as usize, c.u32() as usize);
+            regions.push(Region { name, range: lo..hi });
+        }
+    }
 
     let state = BrainState {
         v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig, syn_res,
+        plastic_mask,
     };
-    Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state })
+    Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state, regions })
 }
 
 #[cfg(test)]
@@ -228,6 +254,7 @@ mod tests {
             post_trace: vec![0.05, 0.06, 0.07, 0.08],
             elig: vec![0.9, -0.8, 0.7],
             syn_res: vec![1.0, 0.7, 0.45, 1.0],
+            plastic_mask: vec![1.0, 0.0, 0.3],
         };
         (n, sc, type_id, positions, conn, state)
     }
@@ -237,8 +264,14 @@ mod tests {
         let (n, sc, type_id, positions, conn, state) = sample();
         let path = std::env::temp_dir().join("caine_snap_std.bin");
         let path = path.to_string_lossy().to_string();
-        save(&path, n, 1, &sc, &type_id, &positions, &conn, &state).unwrap();
+        let regions = vec![
+            Region { name: "eye".into(), range: 0..2 },
+            Region { name: "memory".into(), range: 2..4 },
+        ];
+        save(&path, n, 1, &sc, &type_id, &positions, &conn, &state, &regions).unwrap();
         let s = load(&path).unwrap();
+        assert_eq!(s.regions, regions);
+        assert_eq!(s.state.plastic_mask, vec![1.0, 0.0, 0.3], "frozen wiring stays frozen");
         assert_eq!(s.scalars.std_u, 0.3);
         assert_eq!(s.scalars.std_tau_rec, 250.0);
         assert_eq!(s.scalars.tau_syn_slow, 90.0);
@@ -253,8 +286,10 @@ mod tests {
         let (n, sc, type_id, positions, conn, state) = sample();
         let path = std::env::temp_dir().join("caine_snap_v1.bin");
         let path = path.to_string_lossy().to_string();
-        save(&path, n, 9, &sc, &type_id, &positions, &conn, &state).unwrap();
+        save(&path, n, 9, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
         let v2 = std::fs::read(&path).unwrap();
+        // v4 tail: mask (one f32 per synapse) + empty region table (count 0)
+        let v2 = &v2[..v2.len() - conn.synapses() * 4 - 4];
         let header = 4 + 4 + 4 + 4 + 8; // magic, version, n, e, seed
         let std_at = header + 13 * 4 + 4; // 13 f32 scalars + plastic flag
         let mut v1 = Vec::new();
@@ -262,6 +297,7 @@ mod tests {
         v1.extend_from_slice(&1u32.to_le_bytes());
         v1.extend_from_slice(&v2[8..std_at]);
         // drop std_u, std_tau_rec, tau_syn_slow (v2/v3 fields) and the resources
+        // (and, above, the v4 mask + regions)
         v1.extend_from_slice(&v2[std_at + 12..v2.len() - n as usize * 4]);
         std::fs::write(&path, &v1).unwrap();
 
@@ -269,6 +305,8 @@ mod tests {
         assert_eq!(s.seed, 9);
         assert_eq!(s.scalars.std_u, 0.0, "v1 brains ran without STD");
         assert!(s.state.syn_res.iter().all(|&x| x == 1.0), "v1 resources load full");
+        assert!(s.state.plastic_mask.iter().all(|&x| x == 1.0), "pre-v4 brains learn everywhere");
+        assert!(s.regions.is_empty());
         assert_eq!(s.state.weight, state.weight);
         assert_eq!(s.state.elig, state.elig);
         assert_eq!(s.state.v, state.v);
@@ -298,11 +336,12 @@ mod tests {
             post_trace: vec![0.05, 0.06, 0.07, 0.08],
             elig: vec![0.9, -0.8, 0.7],
             syn_res: vec![1.0; 4],
+            plastic_mask: vec![1.0; 3],
         };
 
         let path = std::env::temp_dir().join("caine_snap_unittest.bin");
         let path = path.to_string_lossy().to_string();
-        save(&path, n, 0xABCD, &sc, &type_id, &positions, &conn, &state).unwrap();
+        save(&path, n, 0xABCD, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
         let s = load(&path).unwrap();
 
         assert_eq!(s.n, n);

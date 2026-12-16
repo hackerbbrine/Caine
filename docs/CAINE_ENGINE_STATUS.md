@@ -13,17 +13,20 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Senses routed into dedicated cortical input regions; live synthetic stimuli | `sensory.rs`, `main.rs` | `--regiontest` |
 | Motor output: 6 discrete controls decoded from per-control neuron groups | `motor.rs` | `--motortest` |
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
-| Per-synapse plasticity mask: freeze a projection, learn only a readout (enables layered brains) | `shaders/brain.wgsl`, `brain.rs` (`Brain::new_masked`) | `--snaptest`/`--teachtest` (mask=all-1 ⇒ unchanged) |
-| **Working memory**: a recurrent attractor that holds a thought after its input is gone, and can be rewritten | `memory.rs`, `main.rs` memtest | `--memtest` (30/30 seeded trials) |
+| Per-synapse plasticity mask = learning-rate gain (0 frozen, 1 normal, anything between): freeze a projection, or learn one route slower than another | `shaders/brain.wgsl`, `brain.rs` (`Brain::new_masked`) | `--snaptest`/`--teachtest` (mask=all-1 ⇒ unchanged) |
+| **Working memory**: a recurrent attractor that holds a thought after its input is gone, and can be rewritten | `memory.rs`, `main.rs` memtest | `--memtest` (39/40 seeded trials) |
+| **Memory-guided looking**: a target is flashed, hidden, and Caine looks where it *was* — the memory, not the eyes, drives the gaze (lesion it and he can't) | `recall.rs` | `--recall` |
+| Per-neuron-type synaptic speed: fast sensorimotor cells (`tau_syn`) and slow NMDA-like memory cells (`tau_syn_slow`) in one brain | `shaders/brain.wgsl`, `brain.rs` (`T_RS_MEM`, `T_FS_MEM`) | no memory cells ⇒ every other mode bit-exact |
+| Clean wake-up: reset all activity, keep every learned weight (`Brain::clear_activity`) | `brain.rs` | `--recall` still-test |
 | Short-term synaptic depression (Tsodyks–Markram, excitatory, opt-in via `std_u`) | `shaders/brain.wgsl`, `brain.rs` | `--memtest`; off ⇒ every other mode bit-exact |
 | Composable circuits: build sub-circuits as edge lists at any offset, merge into one brain | `brain.rs` (`Connectivity::from_edges`), `memory.rs` | `cargo test` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
 | Embodied teaching: the deep-RL tutor trains Caine to orient toward (and track) a target anywhere it sees, via two-axis gaze | `world.rs`, `main.rs` embody | `--embody` |
-| Persistence: save/resume the whole brain bit-for-bit (snapshot v2; v1 files still load) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
+| Persistence: save/resume the whole brain bit-for-bit (snapshot v3; v1/v2 files still load) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
 | Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world/memory | `cargo test` (26 passing) |
+| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world/memory/recall | `cargo test` (28 passing) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -168,7 +171,11 @@ inhibitory pool (12 FS neurons).
    activity at ~60 Hz**, with zero input.
 3. **Rewrite** — drive slot 4: slot 1 is evicted and slot 4 now holds, **100%**.
 
-**PASS 30/30** seeded trials (3 base seeds × 10). It took four real problems to
+**PASS 30/30** seeded trials (3 base seeds × 10) when it landed. Since memory
+cells got their own neuron types (slow synapses only on them, so a memory bank
+can live inside a fast sensorimotor brain), it is **39/40** over four base seeds:
+one seed's write doesn't take (the bank stays silent — nothing imagined, but
+nothing held either). It took four real problems to
 get there, and each fix is a genuine piece of neuroscience, not a fudge:
 
 - **Linear synapses can't hold a memory.** An assembly with unbounded synaptic
@@ -199,7 +206,7 @@ full protocol; see the comment on `wm_default` in `main.rs`.
 |---|---|---|
 | Reflex | sees target → turns toward it (orient, track, two-axis gaze) | **done** |
 | **Working memory** | holds a thought after the input is gone; can be rewritten | **done** (`--memtest`) |
-| Object permanence | keeps looking where the target *was* when it's hidden — memory wired into the embodied loop | next |
+| **Object permanence** | looks where the target *was* after it's hidden — memory wired into the gaze | **done** (`--recall`) |
 | Prediction | anticipates where things will be; surprise when wrong (predictive coding) | planned |
 | Intrinsic drive | explores because it wants to (curiosity from its own surprise), not only for the tutor's reward | planned |
 | Attention / salience | picks the important thing out of clutter | planned (clutter baseline measured) |
@@ -217,10 +224,9 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 ## Not done yet
 
-- **Object permanence**: wire the working-memory bank into the embodied brain
-  (retina → memory slots → gaze), so Caine keeps orienting to a target through
-  an occlusion. Needs per-neuron synaptic time constants (memory neurons slow,
-  sensorimotor neurons fast) — today `tau_syn` is brain-wide.
+- **One brain**: every skill (orienting, memory, memory-guided looking) lives in
+  its own purpose-built brain. Composing them into one continuously running
+  brain wired to Unity is the next phase — see [`ROADMAP.md`](ROADMAP.md) (Phase B).
 - A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
   black). Everything up to the bridge is verified headless.
 - Teaching the *full-scale* config brain (100k, random E/I) an in-world task:
@@ -243,6 +249,7 @@ cargo run --release -- --embody             # embodied: Caine learns to orient +
 cargo run --release -- --embody --save caine_eye.bin   # keep the taught brain
 cargo run --release -- --embody --load caine_eye.bin   # reload it, already competent
 cargo run --release -- --memtest            # working memory: hold a thought, rewrite it
+cargo run --release -- --recall             # memory-guided looking: Caine looks where a target WAS
 cargo run --release -- --bench              # realtime envelope
 cargo run --release -- --ticks 300 --save brain.bin
 cargo run --release -- --load brain.bin     # resume
