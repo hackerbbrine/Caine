@@ -111,6 +111,27 @@ pub struct RecallParams {
     pub fix_bias: f32,        // resting bias on fixation cells (≤ 0)
     pub w_fg: f32,            // fixation -> gaze groups (inhibition, innate)
     pub w_fm: f32,            // fixation -> memory slots (inhibition, innate)
+    pub sal: Option<SalienceParams>, // A5 salience stage (None = the A3 brain, unchanged)
+}
+
+/// The salience stage (roadmap A5): a priority map in front of the memory.
+///
+/// The direction detectors stop being independent: each direction gets a few
+/// fast inhibitory cells that it drives, and those inhibit the detectors of the
+/// *other* directions (sparing their own and, with `spare = 1`, the immediate
+/// neighbours: long-range inhibition, as in the superior colliculus). Two
+/// blobs then compete before either can write the memory, and the stronger
+/// input silences the weaker. All of it is innate and frozen.
+#[derive(Clone, Copy, Debug)]
+pub struct SalienceParams {
+    pub per_dir: usize, // inhibitory cells per direction
+    pub w_ds: f32,      // detector -> its direction's inhibitory cells
+    pub w_sd: f32,      // inhibitory cell -> detectors of other directions
+    pub spare: i32,     // directions within this circular distance are spared (0 = only itself; -1 = none, a global pool)
+    pub w_self: f32,    // detector group -> itself (recurrent excitation; 0 = none)
+    pub w_top: f32,     // memory slot -> its own direction's detectors (top-down bias; 0 = none)
+    pub surround: f32,  // retinal surround weight (1.0 = the A3 retina)
+    pub bias: f32,      // resting bias on the inhibitory cells
 }
 
 /// Neuron index layout: pixels (both eyes), gaze groups, gaze inhibitory
@@ -129,10 +150,23 @@ pub struct Layout {
     pub mem_base: usize,
     pub fix_n: usize,
     pub fix_base: usize,
+    pub sal_n: usize, // salience-stage inhibitory cells (0 = no stage); placed last
+    pub sal_base: usize,
     pub n: usize,
 }
 
 impl Layout {
+    /// The same layout with a salience stage of `n` cells appended after the
+    /// fixation cells (every other index is unchanged).
+    pub fn with_salience(mut self, n: usize) -> Self {
+        self.sal_base = self.fix_base + self.fix_n;
+        self.sal_n = n;
+        self.n = self.sal_base + n;
+        self
+    }
+    pub fn sal(&self) -> Range<usize> {
+        self.sal_base..self.sal_base + self.sal_n
+    }
     pub fn new(
         ew: usize,
         eh: usize,
@@ -147,7 +181,8 @@ impl Layout {
         let det_base = n_pix + K * out_n + K * k_inh;
         let mem_base = det_base + wm.slots * det_n;
         let fix_base = mem_base + wm.n();
-        Layout { ew, eh, n_eye, n_pix, out_n, k_inh, det_n, det_base, mem_base, fix_n, fix_base, n: fix_base + fix_n }
+        let n = fix_base + fix_n;
+        Layout { ew, eh, n_eye, n_pix, out_n, k_inh, det_n, det_base, mem_base, fix_n, fix_base, sal_n: 0, sal_base: n, n }
     }
     pub fn fix(&self) -> Range<usize> {
         self.fix_base..self.fix_base + self.fix_n
@@ -221,6 +256,29 @@ pub fn assemble(l: &Layout, p: &RecallParams) -> Assembled {
         c.all_to_all(fix.clone(), g.clone(), -p.w_fg, 0.0);
     }
     c.all_to_all(fix.clone(), slots.clone(), -p.w_fm, 0.0);
+    if let Some(s) = &p.sal {
+        // salience: the direction detectors compete before they write the memory
+        assert_eq!(l.sal_n, wm.slots * s.per_dir, "layout salience size must match its params");
+        let sal = c.region("salience", l.sal_n, T_FS);
+        debug_assert_eq!(sal.start, l.sal_base);
+        let n_dir = wm.slots;
+        for d in 0..n_dir {
+            let own = sal.start + d * s.per_dir..sal.start + (d + 1) * s.per_dir;
+            c.all_to_all(det[d].clone(), own.clone(), s.w_ds, 0.0);
+            for e in 0..n_dir {
+                let dist = (d + n_dir - e) % n_dir;
+                if dist.min(n_dir - dist) as i32 > s.spare {
+                    c.all_to_all(own.clone(), det[e].clone(), -s.w_sd, 0.0);
+                }
+            }
+            if s.w_self > 0.0 {
+                c.all_to_all(det[d].clone(), det[d].clone(), s.w_self, 0.0);
+            }
+            if s.w_top > 0.0 {
+                c.all_to_all(wm.slot_range(mem.start, d), det[d].clone(), s.w_top, 0.0);
+            }
+        }
+    }
     c.build()
 }
 
@@ -238,6 +296,7 @@ pub struct RecallBrain {
     pub wiring: Assembled, // regions, connectivity and learning-rate mask
     sc: BrainScalars,
     pub lesion_fix: bool, // control: silence the fixation cells
+    pub lesion_sal: bool, // control: silence the salience stage's inhibitory cells
     pub l: Layout,
     pub p: RecallParams,
     retina: Retina,
@@ -276,7 +335,11 @@ impl RecallBrain {
             seed,
             Some(&wiring.mask),
         );
-        RecallBrain { brain, wiring, sc, lesion_fix: false, l, p, retina: Retina::new(l.ew, l.eh, p.retina_amp), i_ext: vec![0.0; l.n] }
+        let mut retina = Retina::new(l.ew, l.eh, p.retina_amp);
+        if let Some(s) = &p.sal {
+            retina.surround = s.surround;
+        }
+        RecallBrain { brain, wiring, sc, lesion_fix: false, lesion_sal: false, l, p, retina, i_ext: vec![0.0; l.n] }
     }
 
     /// Persist the whole brain: wiring, learned weights, learning-rate mask,
@@ -345,6 +408,12 @@ impl RecallBrain {
         let fix_drive = if self.lesion_fix { ABLATE } else { self.p.fix_bias };
         for v in self.i_ext[l.fix()].iter_mut() {
             *v = fix_drive;
+        }
+        if let Some(s) = &self.p.sal {
+            let sal_drive = if self.lesion_sal { ABLATE } else { s.bias };
+            for v in self.i_ext[l.sal()].iter_mut() {
+                *v = sal_drive;
+            }
         }
         if let Some(a) = babble {
             for g in 0..K {
@@ -597,8 +666,15 @@ pub fn default_params() -> (Layout, RecallParams) {
         fix_bias: -4.0,
         w_fg: 3.0,
         w_fm: 1.0,
+        sal: None,
     };
     (Layout::new(13, 9, 24, 10, 8, 8, &wm), p)
+}
+
+/// The A3 brain plus a salience stage `s` (layout grows by its cells, at the end).
+pub fn with_salience(l: Layout, mut p: RecallParams, s: SalienceParams) -> (Layout, RecallParams) {
+    p.sal = Some(s);
+    (l.with_salience(p.wm.slots * s.per_dir), p)
 }
 
 /// Scores of a brain on the delayed-response task.
@@ -715,10 +791,15 @@ pub fn print_scores(tag: &str, s: &Scores) {
 /// Teach the brain with the tutor: 12,000 delayed-response trials, half with
 /// the target visible, half with it hidden 0.3–1 s before Caine may move.
 pub fn train(rb: &mut RecallBrain, seed: u64, eval_rng: &mut Rng) {
+    train_for(rb, seed, 12000, eval_rng);
+}
+
+/// As `train`, with a chosen number of trials (the dopamine taper still
+/// spans the second half).
+pub fn train_for(rb: &mut RecallBrain, seed: u64, trials: usize, eval_rng: &mut Rng) {
     let mut tutor = ActorCritic::new(4, 24, K, 0.03, 0.9, 1.0, seed ^ 0xDEE9);
     let mut rng = Rng::new(seed ^ 0x2EC4_7EAC);
     let mut live = OrientWorld::with_mode(rb.l.ew, rb.l.eh, seed ^ 0xA_C710, true);
-    let trials = 12000usize;
     let block = 1000usize;
     println!("training    : {trials} trials (half visible, half with the target hidden 0.3-1 s before Caine may move;");
     println!("              dopamine tapers to 20% over the second half so learning settles)");
@@ -840,9 +921,261 @@ pub fn experiment(gpu: &Gpu, seed: u64, save: Option<&str>) {
     );
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// A5 — salience: which of two blobs gets written into the memory map.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn circ_dist(a: usize, b: usize, n: usize) -> usize {
+    let d = (a + n - b) % n;
+    d.min(n - d)
+}
+
+/// How a cue gets written. Only innate wiring is involved (retina → detectors
+/// → memory map; the salience stage if present), so this is meaningful on an
+/// untrained brain. Each trial: target (+ distractor) shown for `CUE_MS`, then
+/// `delay` ms of darkness, then the memory map is read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WriteProbe {
+    pub kept: f32,    // the map holds the true target's direction (±1 slot)
+    pub took: f32,    // ...the distractor's direction instead
+    pub empty: f32,   // nothing held
+    pub d_share: f32, // during the cue: distractor detectors' share of target+distractor detector spikes
+    pub t_hz: f32,    // during the cue: mean rate of the target direction's detectors
+}
+
+pub fn write_probe(rb: &mut RecallBrain, reps: usize, amp: f32, delay: u32, seed: u64) -> WriteProbe {
+    let mut w = OrientWorld::with_mode(rb.l.ew, rb.l.eh, seed, true);
+    w.set_distractor(amp);
+    let slots = rb.p.wm.slots;
+    let det = |c: &[u32], d: usize, l: &Layout| -> u32 {
+        let lo = l.det_base + d * l.det_n;
+        c[lo..lo + l.det_n].iter().sum()
+    };
+    let (mut kept, mut took, mut empty) = (0usize, 0usize, 0usize);
+    let (mut share, mut n_share, mut t_hz) = (0.0f32, 0usize, 0.0f32);
+    for _ in 0..reps {
+        w.respawn();
+        rb.set_input(Some(&w), None, false);
+        rb.brain.reset_counts();
+        rb.brain.step_network(CUE_MS);
+        let c = rb.brain.read_spike_counts();
+        let want = direction_of(w.tx, w.ty, slots);
+        let tc = det(&c, want, &rb.l);
+        t_hz += tc as f32 / rb.l.det_n as f32 / (CUE_MS as f32 / 1000.0);
+        let dist_dir = w.distractor().map(|(x, y)| direction_of(x, y, slots));
+        if let Some(dd) = dist_dir {
+            if circ_dist(dd, want, slots) >= 2 {
+                let dc = det(&c, dd, &rb.l);
+                if tc + dc > 0 {
+                    share += dc as f32 / (tc + dc) as f32;
+                    n_share += 1;
+                }
+            }
+        }
+        rb.set_input(None, None, false);
+        rb.brain.step_network(delay);
+        rb.brain.reset_counts();
+        rb.brain.step_network(EVAL_MS);
+        let r = rb.read_response(EVAL_MS);
+        match r.slot {
+            None => empty += 1,
+            Some(s) if circ_dist(s, want, slots) <= 1 => kept += 1,
+            Some(s) if dist_dir.is_some_and(|dd| circ_dist(s, dd, slots) <= 1) => took += 1,
+            Some(_) => {}
+        }
+    }
+    let n = reps as f32;
+    WriteProbe {
+        kept: kept as f32 / n,
+        took: took as f32 / n,
+        empty: empty as f32 / n,
+        d_share: if n_share > 0 { share / n_share as f32 } else { 0.0 },
+        t_hz: t_hz / n,
+    }
+}
+
+/// One row of the A5 battery: gaze accuracy and what the memory map kept, at
+/// one distractor brightness.
+#[derive(Clone, Copy, Debug)]
+pub struct ClutterRow {
+    pub amp: f32,
+    pub visible: f32, // target in view when Caine moves
+    pub reflex: f32,  // ...with the memory map silenced (the reflex route alone)
+    pub memory: f32,  // target hidden 1 s before Caine may move
+    pub kept: f32,    // after that second, the map holds the true target's direction (±1)
+}
+
+fn clutter_rows(rb: &mut RecallBrain, reps: usize, seed: u64) -> Vec<ClutterRow> {
+    let mut rng = Rng::new(seed);
+    let mut next = || rng.f32().to_bits() as u64;
+    [0.0f32, 0.35, 0.6]
+        .iter()
+        .map(|&amp| {
+            let (visible, _) = accuracy_cluttered(rb, reps, 0, true, false, amp, next());
+            let (reflex, _) = accuracy_cluttered(rb, reps, 0, true, true, amp, next());
+            let (memory, kept) = accuracy_cluttered(rb, reps, 1000, false, false, amp, next());
+            ClutterRow { amp, visible, reflex, memory, kept }
+        })
+        .collect()
+}
+
+fn print_rows(tag: &str, rows: &[ClutterRow]) {
+    for r in rows {
+        println!(
+            "  {tag:<16} {:>4.2}x   visible {:>3.0}%  (reflex only {:>3.0}%)   from memory (1s) {:>3.0}%   map kept the target {:>3.0}%",
+            r.amp,
+            r.visible * 100.0,
+            r.reflex * 100.0,
+            r.memory * 100.0,
+            r.kept * 100.0
+        );
+    }
+}
+
+/// Nothing shown: does Caine stay still, and does a memory ignite on its own?
+fn quiet_check(rb: &mut RecallBrain, reps: usize) -> (f32, f32) {
+    let (mut still, mut false_mem) = (0usize, 0usize);
+    for _ in 0..reps {
+        rb.forget();
+        rb.dark(1000);
+        rb.set_input(None, None, false);
+        rb.brain.reset_counts();
+        rb.brain.step_network(EVAL_MS);
+        let r = rb.read_response(EVAL_MS);
+        still += (r.combo == [0.0; 4]) as usize;
+        false_mem += r.slot.is_some() as usize;
+    }
+    (still as f32 / reps as f32, false_mem as f32 / reps as f32)
+}
+
+/// The salience stage's operating point (see `salience_experiment` for how it
+/// was chosen).
+pub fn default_salience() -> SalienceParams {
+    SalienceParams { per_dir: 4, w_ds: 2.0, w_sd: 3.0, spare: 1, w_self: 0.0, w_top: 0.0, surround: 1.0, bias: 0.0 }
+}
+
+/// Roadmap A5: does a salience stage let the brighter (true) target win the
+/// memory write and the gaze when a dimmer distractor is shown with it?
+pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
+    let (l0, p0) = default_params();
+    let (l1, p1) = with_salience(l0, p0, default_salience());
+    println!("\n=== A5 salience: with a distractor in view, which blob does Caine remember and look at? ===");
+    println!("stage       : {:?}", p1.sal.unwrap());
+    println!("brains      : A3 {} neurons / A5 {} neurons (+{} salience cells)", l0.n, l1.n, l1.sal_n);
+
+    let reps = 200;
+    println!("\n-- how the cue is written (innate wiring only; untrained brains; {reps} trials per row, 1 s delay) --");
+    for (tag, l, p, lesion) in [("A3", l0, p0, false), ("A5", l1, p1, false), ("A5, stage lesioned", l1, p1, true)] {
+        let mut rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
+        rb.lesion_sal = lesion;
+        for amp in [0.0f32, 0.35, 0.6] {
+            let w = write_probe(&mut rb, reps, amp, 1000, seed ^ 0x5A11 ^ amp.to_bits() as u64);
+            println!(
+                "  {tag:<18} {amp:>4.2}x  map kept target {:>3.0}%  took distractor {:>3.0}%  empty {:>3.0}%   cue: target detectors {:>3.0} Hz, distractor share {:>3.0}%",
+                w.kept * 100.0,
+                w.took * 100.0,
+                w.empty * 100.0,
+                w.t_hz,
+                w.d_share * 100.0
+            );
+        }
+    }
+
+    println!("\n-- trained: both arms get the same {trials} tutor trials (no distractor in training), then the same tests --");
+    let mut summary = Vec::new();
+    for (tag, l, p) in [("A3", l0, p0), ("A5", l1, p1)] {
+        let mut rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
+        let mut eval_rng = Rng::new(seed ^ 0xE7A1);
+        println!("[{tag}]");
+        train_for(&mut rb, seed, trials, &mut eval_rng);
+        let rows = clutter_rows(&mut rb, reps, seed ^ 0xC1A7);
+        print_rows(tag, &rows);
+        let (still, false_mem) = quiet_check(&mut rb, reps / 2);
+        println!("  {tag:<16} nothing shown -> stays still {:.0}% (false memory {:.0}%)", still * 100.0, false_mem * 100.0);
+        summary.push((tag.to_string(), rows.clone()));
+        if p.sal.is_some() {
+            rb.lesion_sal = true;
+            let rows = clutter_rows(&mut rb, reps, seed ^ 0xC1A7);
+            print_rows("A5, stage lesioned", &rows);
+            summary.push(("A5, stage lesioned".to_string(), rows));
+            rb.lesion_sal = false;
+        }
+    }
+    println!("\nsummary (seed {seed:#x}, {trials} training trials per arm, {reps} test trials per cell):");
+    println!("  {:<20} {:>22} {:>22} {:>22}", "", "no distractor", "0.35x distractor", "0.60x distractor");
+    println!("  {:<20} {:>22} {:>22} {:>22}", "", "vis / mem / kept", "vis / mem / kept", "vis / mem / kept");
+    for (tag, rows) in &summary {
+        let cells: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{:>3.0} / {:>3.0} / {:>3.0}", r.visible * 100.0, r.memory * 100.0, r.kept * 100.0))
+            .collect();
+        println!("  {tag:<20} {:>22} {:>22} {:>22}", cells[0], cells[1], cells[2]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Development probe for the salience stage (needs the GPU; run by hand):
+    /// `CAINE_SAL="off;4,2,3,1,0,0,1,0" cargo test --release salience_sweep -- --ignored --nocapture`
+    /// Each config: per_dir, w_ds, w_sd, spare, w_self, w_top, surround, bias.
+    /// Optional: CAINE_REPS (default 100), CAINE_DELAY ms (300), CAINE_SEEDS ("1,2,3").
+    #[test]
+    #[ignore]
+    fn salience_sweep() {
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let reps: usize = env("CAINE_REPS", "100").parse().unwrap();
+        let delay: u32 = env("CAINE_DELAY", "300").parse().unwrap();
+        let seeds: Vec<u64> = env("CAINE_SEEDS", "1,2,3").split(',').map(|x| x.trim().parse().unwrap()).collect();
+        let gpu = Gpu::new();
+        for cfg in env("CAINE_SAL", "off").split(';') {
+            let (l0, p0) = default_params();
+            let (l, p) = if cfg.trim() == "off" {
+                (l0, p0)
+            } else {
+                let v: Vec<f32> = cfg.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                let s = SalienceParams {
+                    per_dir: v[0] as usize,
+                    w_ds: v[1],
+                    w_sd: v[2],
+                    spare: v[3] as i32,
+                    w_self: v[4],
+                    w_top: v[5],
+                    surround: v[6],
+                    bias: v[7],
+                };
+                with_salience(l0, p0, s)
+            };
+            let mut acc = [WriteProbe::default(); 3];
+            for &seed in &seeds {
+                let mut rb = RecallBrain::new(&gpu, l, p, seed ^ 0x2EC4);
+                for (i, amp) in [0.0f32, 0.35, 0.6].into_iter().enumerate() {
+                    let w = write_probe(&mut rb, reps, amp, delay, seed ^ 0x5A11 ^ amp.to_bits() as u64);
+                    acc[i].kept += w.kept;
+                    acc[i].took += w.took;
+                    acc[i].empty += w.empty;
+                    acc[i].d_share += w.d_share;
+                    acc[i].t_hz += w.t_hz;
+                }
+            }
+            let k = seeds.len() as f32;
+            let row: Vec<String> = acc
+                .iter()
+                .map(|w| {
+                    format!(
+                        "kept {:>3.0} took {:>3.0} empty {:>3.0} share {:>3.0} hz {:>3.0}",
+                        w.kept / k * 100.0,
+                        w.took / k * 100.0,
+                        w.empty / k * 100.0,
+                        w.d_share / k * 100.0,
+                        w.t_hz / k
+                    )
+                })
+                .collect();
+            println!("[{cfg:<28}] 0x: {} | .35x: {} | .6x: {}", row[0], row[1], row[2]);
+        }
+    }
 
     #[test]
     fn directions_cover_the_circle() {
@@ -900,6 +1233,54 @@ mod tests {
         assert!(!fix_in.is_empty() && fix_in.iter().all(|&pre| pre < l.n_pix), "fixation hears only the fovea");
         for g in 0..K {
             assert!(inputs(l.grp(g).start).contains(&l.fix_base), "fixation holds gaze group {g}");
+        }
+    }
+
+    #[test]
+    fn salience_stage_is_additive_and_long_range() {
+        let (l0, p0) = default_params();
+        let base = assemble(&l0, &p0);
+        let s = default_salience();
+        let (l, p) = with_salience(l0, p0, s);
+        let a = assemble(&l, &p);
+        // every A3 neuron keeps its index and type; the stage is appended last
+        assert_eq!(&a.types[..l0.n], &base.types[..]);
+        assert_eq!(&a.regions[..base.regions.len()], &base.regions[..]);
+        assert_eq!(a.region("salience"), l.sal());
+        assert_eq!(l.sal_base, l0.n);
+        assert!(a.types[l.sal()].iter().all(|&t| t == T_FS), "salience cells are fast inhibitory cells");
+        let conn = &a.conn;
+        let inputs = |post: usize| -> Vec<(usize, f32, f32)> {
+            (conn.offsets[post] as usize..conn.offsets[post + 1] as usize)
+                .map(|i| (conn.pre_index[i] as usize, conn.weight[i], a.mask[i]))
+                .collect()
+        };
+        let slots = p.wm.slots;
+        for d in 0..slots {
+            // a detector is inhibited by the salience cells of every direction
+            // farther than `spare` away, and by none nearer (itself included)
+            let det_in = inputs(l.det(d).start);
+            for e in 0..slots {
+                let cells = l.sal_base + e * s.per_dir..l.sal_base + (e + 1) * s.per_dir;
+                let hit = det_in.iter().filter(|(pre, _, _)| cells.contains(pre)).count();
+                let far = circ_dist(d, e, slots) as i32 > s.spare;
+                assert_eq!(hit, if far { s.per_dir } else { 0 }, "detector {d} <- salience {e}");
+            }
+            // the salience cells of direction d hear only direction d's detectors
+            let sal_in = inputs(l.sal_base + d * s.per_dir);
+            assert!(sal_in.iter().all(|(pre, w, _)| l.det(d).contains(pre) && *w > 0.0));
+            assert_eq!(sal_in.len(), l.det_n);
+        }
+        // innate and frozen: nothing touching the stage learns
+        for post in 0..l.n {
+            for (pre, w, m) in inputs(post) {
+                if l.sal().contains(&pre) || l.sal().contains(&post) {
+                    assert_eq!(m, 0.0, "salience synapses are innate");
+                }
+                if l.sal().contains(&pre) {
+                    assert!(w < 0.0, "salience cells only inhibit");
+                }
+            }
         }
     }
 }

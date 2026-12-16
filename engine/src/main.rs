@@ -50,6 +50,8 @@ struct Args {
     embody: bool,
     memtest: bool,
     recall: bool,
+    salience: bool,
+    trials: Option<usize>,
     life: bool,
     mind: bool,
     bench: bool,
@@ -85,6 +87,7 @@ fn print_usage() {
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --memtest      working memory: a recurrent attractor holds a thought\n  \
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
+           --salience     A5 salience: a priority stage lets the brighter target win the memory and the gaze (--trials n, default 4000)\n  \
            --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
            --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
@@ -120,6 +123,8 @@ fn parse_args() -> Args {
         embody: false,
         memtest: false,
         recall: false,
+        salience: false,
+        trials: None,
         life: false,
         mind: false,
         bench: false,
@@ -142,6 +147,8 @@ fn parse_args() -> Args {
             "--embody" => a.embody = true,
             "--memtest" => a.memtest = true,
             "--recall" => a.recall = true,
+            "--salience" => a.salience = true,
+            "--trials" => a.trials = it.next().and_then(|s| s.parse().ok()),
             "--life" => a.life = true,
             "--mind" => a.mind = true,
             "--bench" => a.bench = true,
@@ -1986,6 +1993,10 @@ fn main() {
     }
     if args.recall {
         recall::experiment(&gpu, cfg.seed, args.save.as_deref());
+        return;
+    }
+    if args.salience {
+        recall::salience_experiment(&gpu, cfg.seed, args.trials.unwrap_or(4000));
         return;
     }
     if args.bench {

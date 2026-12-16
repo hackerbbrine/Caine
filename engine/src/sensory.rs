@@ -132,11 +132,15 @@ pub struct Retina {
     pub w: usize,
     pub h: usize,
     pub amp: f32,
+    /// Weight of the surround (the 3×3 mean) subtracted from the centre. 1.0 is
+    /// the plain on-centre cell; above 1 the surround wins over a uniform
+    /// patch, so only a local *peak* drives the cell (sharper, more selective).
+    pub surround: f32,
 }
 
 impl Retina {
     pub fn new(w: usize, h: usize, amp: f32) -> Self {
-        Retina { w, h, amp }
+        Retina { w, h, amp, surround: 1.0 }
     }
 
     /// `img` is row-major grayscale in [0,1], length w*h. Writes w*h currents.
@@ -159,7 +163,7 @@ impl Retina {
                     }
                 }
                 let mean = sum / cnt;
-                out[y * w + x] = self.amp * (c - mean).max(0.0); // on-centre
+                out[y * w + x] = self.amp * (c - self.surround * mean).max(0.0); // on-centre
             }
         }
     }
