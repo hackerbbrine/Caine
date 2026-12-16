@@ -11,10 +11,13 @@ const MAGIC: u32 = 0x5053_4e43; // "CNSP"
 // v3 adds tau_syn_slow (synaptic decay of memory cells, types 2/3).
 // v4 adds the per-synapse learning-rate mask and the region map (named neuron
 // ranges of an assembled brain).
+// v5 appends, after the region table, the receptor-mode flag and the slow
+// (NMDA) synaptic current `i_slow` (receptor-based synapses).
 // Older files still load exactly as they ran: they have no memory cells, v1
 // files have STD off with full resources, and pre-v4 files learn everywhere at
-// the global rate (mask all 1) with no named regions.
-const VERSION: u32 = 4;
+// the global rate (mask all 1) with no named regions, and pre-v5 files run the
+// legacy post-type synapses (receptor mode off, i_slow all 0).
+const VERSION: u32 = 5;
 
 /// Everything needed to reconstruct a running brain.
 pub struct Snapshot {
@@ -107,6 +110,9 @@ pub fn save(
         wu32(&mut w, r.range.start as u32)?;
         wu32(&mut w, r.range.end as u32)?;
     }
+    // v5 trailer: receptor-based synapses
+    wu32(&mut w, sc.receptor_mode as u32)?;
+    wslice(&mut w, &state.i_slow)?;
     w.flush()?;
     Ok(())
 }
@@ -136,7 +142,12 @@ impl<'a> Cur<'a> {
         out
     }
     fn vec_f32(&mut self, n: usize) -> Vec<f32> {
-        let out = bytemuck::cast_slice(&self.b[self.p..self.p + n * 4]).to_vec();
+        // byte-wise, not cast_slice: the v5 trailer follows the variable-length
+        // region names, so it need not be 4-byte aligned in the buffer
+        let out = self.b[self.p..self.p + n * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         self.p += n * 4;
         out
     }
@@ -187,6 +198,7 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
         dt, syn_scale, tau_syn, tau_syn_slow, tau_ou, bg_mu, bg_sigma,
         plastic, tau_pre, tau_post, tau_elig, a_plus, a_minus, lr, w_max,
         std_u, std_tau_rec,
+        receptor_mode: false, // set from the v5 trailer below
     };
 
     let nn = n as usize;
@@ -217,10 +229,17 @@ pub fn load(path: &str) -> io::Result<Snapshot> {
             regions.push(Region { name, range: lo..hi });
         }
     }
+    let mut scalars = scalars;
+    let i_slow = if ver >= 5 {
+        scalars.receptor_mode = c.u32() != 0;
+        c.vec_f32(nn)
+    } else {
+        vec![0.0f32; nn]
+    };
 
     let state = BrainState {
-        v, u, i_syn, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig, syn_res,
-        plastic_mask,
+        v, u, i_syn, i_slow, i_bg, rng_state, spike, weight, pre_trace, post_trace, elig,
+        syn_res, plastic_mask,
     };
     Ok(Snapshot { n, seed, scalars, type_id, positions, offsets, pre_index, state, regions })
 }
@@ -246,6 +265,7 @@ mod tests {
             v: vec![-65.0, -64.0, -63.0, -62.0],
             u: vec![-13.0, -12.5, -12.0, -11.5],
             i_syn: vec![0.1, 0.2, 0.3, 0.4],
+            i_slow: vec![0.0; 4],
             i_bg: vec![1.0, 1.1, 1.2, 1.3],
             rng_state: vec![7, 8, 9, 10],
             spike: vec![0, 1, 0, 1],
@@ -288,6 +308,8 @@ mod tests {
         let path = path.to_string_lossy().to_string();
         save(&path, n, 9, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
         let v2 = std::fs::read(&path).unwrap();
+        // v5 tail: receptor flag + i_slow (one f32 per neuron)
+        let v2 = &v2[..v2.len() - 4 - n as usize * 4];
         // v4 tail: mask (one f32 per synapse) + empty region table (count 0)
         let v2 = &v2[..v2.len() - conn.synapses() * 4 - 4];
         let header = 4 + 4 + 4 + 4 + 8; // magic, version, n, e, seed
@@ -328,6 +350,7 @@ mod tests {
             v: vec![-65.0, -64.0, -63.0, -62.0],
             u: vec![-13.0, -12.5, -12.0, -11.5],
             i_syn: vec![0.1, 0.2, 0.3, 0.4],
+            i_slow: vec![0.0; 4],
             i_bg: vec![1.0, 1.1, 1.2, 1.3],
             rng_state: vec![7, 8, 9, 10],
             spike: vec![0, 1, 0, 1],
@@ -363,6 +386,50 @@ mod tests {
         assert_eq!(s.scalars.dt, sc.dt);
         assert_eq!(s.scalars.plastic, sc.plastic);
         assert_eq!(s.scalars.w_max, sc.w_max);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn receptor_mode_and_slow_current_round_trip() {
+        let (n, mut sc, type_id, positions, conn, mut state) = sample();
+        sc.receptor_mode = true;
+        state.i_slow = vec![0.5, -0.25, 3.0, 0.125];
+        let path = std::env::temp_dir().join("caine_snap_receptor.bin");
+        let path = path.to_string_lossy().to_string();
+        let regions = vec![Region { name: "memory".into(), range: 0..4 }];
+        save(&path, n, 3, &sc, &type_id, &positions, &conn, &state, &regions).unwrap();
+        let s = load(&path).unwrap();
+        assert!(s.scalars.receptor_mode, "the mode comes back from the file");
+        assert_eq!(s.state.i_slow, state.i_slow);
+        assert_eq!(s.state.i_syn, state.i_syn);
+        assert_eq!(s.regions, regions);
+        let _ = std::fs::remove_file(&path);
+
+        // and an off-mode brain stays off
+        sc.receptor_mode = false;
+        save(&path, n, 3, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
+        assert!(!load(&path).unwrap().scalars.receptor_mode);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn version_4_snapshots_load_with_receptors_off() {
+        let (n, mut sc, type_id, positions, conn, mut state) = sample();
+        sc.receptor_mode = true;
+        state.i_slow = vec![9.0; 4];
+        let path = std::env::temp_dir().join("caine_snap_v4.bin");
+        let path = path.to_string_lossy().to_string();
+        save(&path, n, 5, &sc, &type_id, &positions, &conn, &state, &[]).unwrap();
+        let v5 = std::fs::read(&path).unwrap();
+        // a v4 file is a v5 file without the trailer, with version 4
+        let mut v4 = v5[..v5.len() - 4 - n as usize * 4].to_vec();
+        v4[4..8].copy_from_slice(&4u32.to_le_bytes());
+        std::fs::write(&path, &v4).unwrap();
+        let s = load(&path).unwrap();
+        assert!(!s.scalars.receptor_mode, "pre-v5 brains ran the legacy synapses");
+        assert!(s.state.i_slow.iter().all(|&x| x == 0.0), "pre-v5 slow current loads as 0");
+        assert_eq!(s.state.i_syn, state.i_syn);
+        assert_eq!(s.state.plastic_mask, state.plastic_mask);
         let _ = std::fs::remove_file(&path);
     }
 

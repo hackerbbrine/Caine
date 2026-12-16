@@ -575,6 +575,7 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
         lr: 0.03,     //   decides potentiation vs depression (avoids sign flips)
         w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x1EA2);
 
@@ -834,6 +835,7 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x5EE);
 
@@ -989,6 +991,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x7EAC);
 
@@ -1193,6 +1196,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain_seed = cfg.seed ^ 0xE_B0D;
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, brain_seed);
@@ -1753,6 +1757,7 @@ fn wm_trial(gpu: &Gpu, seed: u64, p: &memory::WmParams, wb: &WmBrain, verbose: b
         // holds at a sane rate instead of running away to firing every step
         std_u: wb.std_u,
         std_tau_rec: wb.std_tau_rec,
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n as u32, &type_id, &conn, sc, seed);
     let mut i_ext = vec![0.0f32; n];

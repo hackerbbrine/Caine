@@ -31,6 +31,13 @@ struct Params {
     std_u: f32,
     std_tau_rec: f32,
     _p3: u32,
+    // receptor-based synapses: 1 = each synapse's decay is set by its PRE
+    // neuron's receptor (type 2 → slow NMDA-like, else fast); 0 = legacy
+    // post-type decay, bit-exact. Padded to keep the struct 16-byte aligned.
+    receptor_mode: u32,
+    _p4: u32,
+    _p5: u32,
+    _p6: u32,
 }
 
 // byte offset of `reward` within Params (field index 14 → 14*4).
@@ -61,6 +68,16 @@ pub struct BrainScalars {
     // recovery time.
     pub std_u: f32,
     pub std_tau_rec: f32,
+    /// Receptor-based synaptic currents. Off (the default): one current per
+    /// neuron whose decay is chosen by the POSTsynaptic type (`tau_syn` for
+    /// types 0/1, `tau_syn_slow` for memory types 2/3) — today's exact
+    /// behaviour. On: two currents per neuron, `i_fast` (AMPA/GABA-A, `tau_syn`)
+    /// and `i_slow` (NMDA, `tau_syn_slow`), and each synapse is routed by its
+    /// PREsynaptic type — memory RS cells (type 2) release onto the slow
+    /// receptor, everything else onto the fast one. So a memory cell's own
+    /// recurrent excitation is slow while its inhibition and sensory input stay
+    /// fast, and a memory cell's output reaches ordinary cells as a slow drive.
+    pub receptor_mode: bool,
 }
 
 impl BrainScalars {
@@ -83,6 +100,7 @@ impl BrainScalars {
             w_max: cfg.w_max,
             std_u: 0.0,
             std_tau_rec: 200.0,
+            receptor_mode: false,
         }
     }
     pub fn quiet(dt: f32) -> Self {
@@ -104,6 +122,7 @@ impl BrainScalars {
             w_max: 4.0,
             std_u: 0.0,
             std_tau_rec: 200.0,
+            receptor_mode: false,
         }
     }
 }
@@ -269,7 +288,8 @@ pub struct Brain {
     v_buf: wgpu::Buffer,
     u_buf: wgpu::Buffer,
     type_buf: wgpu::Buffer,
-    i_syn_buf: wgpu::Buffer,
+    i_syn_buf: wgpu::Buffer, // the fast current (i_fast) in receptor mode
+    i_slow_buf: wgpu::Buffer, // the slow (NMDA) current; stays 0 unless receptor mode
     spike_buf: wgpu::Buffer,
     ptable_buf: wgpu::Buffer,
     i_ext_buf: wgpu::Buffer,
@@ -371,6 +391,10 @@ impl Brain {
             std_u: sc.std_u,
             std_tau_rec: sc.std_tau_rec,
             _p3: 0,
+            receptor_mode: sc.receptor_mode as u32,
+            _p4: 0,
+            _p5: 0,
+            _p6: 0,
         };
         assert!(
             sc.std_u == 0.0 || (sc.std_u > 0.0 && sc.std_u < 1.0 && sc.std_tau_rec >= sc.dt),
@@ -419,6 +443,7 @@ impl Brain {
         };
         let plastic_mask_buf = mk("plastic_mask", bytemuck::cast_slice(&mask_vec));
         let syn_res_buf = mk("syn_res", bytemuck::cast_slice(&vec![1.0f32; nn]));
+        let i_slow_buf = mk("i_slow", bytemuck::cast_slice(&vec![0.0f32; nn]));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("brain.wgsl"),
@@ -427,7 +452,7 @@ impl Brain {
 
         // weight (13) is now read_write (plasticity writes it).
         let read_only = |i: u32| matches!(i, 3 | 6 | 7 | 11 | 12 | 17);
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..19u32)
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..20u32)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -473,6 +498,7 @@ impl Brain {
             &elig_buf,
             &plastic_mask_buf,
             &syn_res_buf,
+            &i_slow_buf,
         ];
         let bg_entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
@@ -518,6 +544,7 @@ impl Brain {
             u_buf,
             type_buf,
             i_syn_buf,
+            i_slow_buf,
             spike_buf,
             ptable_buf,
             i_ext_buf,
@@ -559,6 +586,7 @@ impl Brain {
         q.write_buffer(&self.v_buf, 0, bytemuck::cast_slice(&vec![-65.0f32; n]));
         q.write_buffer(&self.u_buf, 0, bytemuck::cast_slice(&self.u_rest));
         q.write_buffer(&self.i_syn_buf, 0, bytemuck::cast_slice(&zn));
+        q.write_buffer(&self.i_slow_buf, 0, bytemuck::cast_slice(&zn));
         q.write_buffer(&self.i_bg_buf, 0, bytemuck::cast_slice(&zn));
         q.write_buffer(&self.spike_buf, 0, bytemuck::cast_slice(&vec![0u32; n]));
         q.write_buffer(&self.pre_trace_buf, 0, bytemuck::cast_slice(&zn));
@@ -740,6 +768,7 @@ impl Brain {
             v: self.read_f32(&self.v_buf, n),
             u: self.read_f32(&self.u_buf, n),
             i_syn: self.read_f32(&self.i_syn_buf, n),
+            i_slow: self.read_f32(&self.i_slow_buf, n),
             i_bg: self.read_f32(&self.i_bg_buf, n),
             rng_state: self.read_u32(&self.rng_buf),
             spike: self.read_u32(&self.spike_buf),
@@ -758,6 +787,7 @@ impl Brain {
         q.write_buffer(&self.v_buf, 0, bytemuck::cast_slice(&s.v));
         q.write_buffer(&self.u_buf, 0, bytemuck::cast_slice(&s.u));
         q.write_buffer(&self.i_syn_buf, 0, bytemuck::cast_slice(&s.i_syn));
+        q.write_buffer(&self.i_slow_buf, 0, bytemuck::cast_slice(&s.i_slow));
         q.write_buffer(&self.i_bg_buf, 0, bytemuck::cast_slice(&s.i_bg));
         q.write_buffer(&self.rng_buf, 0, bytemuck::cast_slice(&s.rng_state));
         q.write_buffer(&self.spike_buf, 0, bytemuck::cast_slice(&s.spike));
@@ -774,7 +804,8 @@ impl Brain {
 pub struct BrainState {
     pub v: Vec<f32>,
     pub u: Vec<f32>,
-    pub i_syn: Vec<f32>,
+    pub i_syn: Vec<f32>, // the one synaptic current; the FAST one in receptor mode
+    pub i_slow: Vec<f32>, // the slow (NMDA) current in receptor mode; zeros otherwise
     pub i_bg: Vec<f32>,
     pub rng_state: Vec<u32>,
     pub spike: Vec<u32>,
@@ -786,4 +817,59 @@ pub struct BrainState {
     // Per-synapse learning-rate gain. Constant while running, but part of what
     // the brain *is*: a resumed brain must keep its innate (frozen) wiring frozen.
     pub plastic_mask: Vec<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::Gpu;
+
+    /// Four cells: memory RS (0) → plain RS (1), and memory FS (2) → memory RS
+    /// (3). Both presynaptic cells fire once at t = 0; nothing else drives the
+    /// brain (no noise, no STD, no plasticity). Returns (i_syn, i_slow) one step
+    /// after the spike and eleven steps after it.
+    fn one_spike(receptor_mode: bool) -> [(Vec<f32>, Vec<f32>); 2] {
+        let gpu = Gpu::new();
+        let types = [T_RS_MEM, T_RS, T_FS_MEM, T_RS_MEM];
+        let conn = Connectivity::from_edges(4, vec![(1, 0, 2.0), (3, 2, -2.0)]);
+        let mut sc = BrainScalars::quiet(1.0);
+        sc.receptor_mode = receptor_mode;
+        let brain = Brain::new(&gpu.device, &gpu.queue, 4, &types, &conn, sc, 7);
+        let mut st = brain.read_state();
+        st.spike = vec![1, 0, 1, 0];
+        brain.restore(&st);
+        brain.step_network(1);
+        let s1 = brain.read_state();
+        brain.step_network(10);
+        let s11 = brain.read_state();
+        [(s1.i_syn, s1.i_slow), (s11.i_syn, s11.i_slow)]
+    }
+
+    fn close(got: f32, want: f32) -> bool {
+        (got - want).abs() <= 1e-4 * want.abs().max(1.0)
+    }
+
+    #[test]
+    fn receptor_mode_routes_by_presynaptic_type() {
+        let [(f1, s1), (f11, s11)] = one_spike(true);
+        let (slow, fast) = ((-10.0f32 / 120.0).exp(), (-10.0f32 / 5.0).exp());
+        // memory RS → plain RS: lands on the slow (NMDA) current and decays slowly
+        assert_eq!((f1[1], s1[1]), (0.0, 2.0));
+        assert!(close(s11[1], 2.0 * slow), "type 2 → type 0 decays slowly: {}", s11[1]);
+        assert_eq!(f11[1], 0.0);
+        // memory FS → memory RS: fast GABA-A current even though the post is a memory cell
+        assert_eq!((f1[3], s1[3]), (-2.0, 0.0));
+        assert!(close(f11[3], -2.0 * fast), "type 3 → type 2 decays fast: {}", f11[3]);
+        assert_eq!(s11[3], 0.0);
+    }
+
+    #[test]
+    fn legacy_mode_keeps_post_type_decay() {
+        let [(f1, s1), (f11, s11)] = one_spike(false);
+        let (slow, fast) = ((-10.0f32 / 120.0).exp(), (-10.0f32 / 5.0).exp());
+        assert_eq!((f1[1], f1[3]), (2.0, -2.0));
+        assert!(close(f11[1], 2.0 * fast), "plain RS post: fast decay: {}", f11[1]);
+        assert!(close(f11[3], -2.0 * slow), "memory RS post: slow decay: {}", f11[3]);
+        assert!(s1.iter().chain(&s11).all(|&x| x == 0.0), "no slow current when off");
+    }
 }

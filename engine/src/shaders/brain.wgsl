@@ -33,6 +33,11 @@ struct Params {
     std_u: f32,       // fraction of resources used per spike (0 = STD off)
     std_tau_rec: f32, // resource recovery time constant (ms)
     _p3: u32,
+    // ── receptor-based synapses ──
+    receptor_mode: u32, // 1 = decay set by the PRE cell's receptor; 0 = legacy post-type decay
+    _p4: u32,
+    _p5: u32,
+    _p6: u32,
 };
 
 @group(0) @binding(0)  var<uniform> P: Params;
@@ -59,6 +64,10 @@ struct Params {
 // spike transmits weight·x, then uses up a fraction std_u of x, which recovers
 // with std_tau_rec. Stays exactly 1.0 when std_u = 0, so STD-off is bit-exact.
 @group(0) @binding(18) var<storage, read_write> syn_res: array<f32>;
+// Receptor mode only: the slow (NMDA-like) synaptic current, fed by memory RS
+// cells (type 2). i_syn then holds the fast (AMPA/GABA-A) current. Untouched
+// (all 0) when receptor_mode = 0.
+@group(0) @binding(19) var<storage, read_write> i_slow: array<f32>;
 
 // ── PRNG (xorshift32 + Box–Muller) ──────────────────────────────────────────
 fn xorshift32(s: u32) -> u32 {
@@ -99,6 +108,23 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= P.n) { return; }
     let start = post_offsets[i];
     let end = post_offsets[i + 1u];
+    if (P.receptor_mode != 0u) {
+        // Receptor-based: the decay belongs to the receptor, i.e. to what the
+        // PRE cell releases. Memory RS cells (type 2) → slow NMDA-like current;
+        // everything else (RS AMPA, FS/memory-FS GABA-A) → fast current.
+        var acc_f = 0.0;
+        var acc_s = 0.0;
+        for (var s = start; s < end; s = s + 1u) {
+            let pre = pre_index[s];
+            if (spike[pre] == 1u) {
+                let x = weight[s] * syn_res[pre];
+                if (type_id[pre] == 2u) { acc_s += x; } else { acc_f += x; }
+            }
+        }
+        i_syn[i] = i_syn[i] * exp(-P.dt / P.tau_syn) + acc_f;
+        i_slow[i] = i_slow[i] * exp(-P.dt / P.tau_syn_slow) + acc_s;
+        return;
+    }
     var acc = 0.0;
     for (var s = start; s < end; s = s + 1u) {
         let pre = pre_index[s];
@@ -139,7 +165,9 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var vv = v[i];
     var uu = u[i];
-    let I = i_syn[i] * P.syn_scale + i_bg[i] + i_ext[i];
+    var isyn = i_syn[i];
+    if (P.receptor_mode != 0u) { isyn = isyn + i_slow[i]; } // i_fast + i_slow
+    let I = isyn * P.syn_scale + i_bg[i] + i_ext[i];
 
     vv = vv + 0.5 * P.dt * (0.04 * vv * vv + 5.0 * vv + 140.0 - uu + I);
     vv = vv + 0.5 * P.dt * (0.04 * vv * vv + 5.0 * vv + 140.0 - uu + I);
