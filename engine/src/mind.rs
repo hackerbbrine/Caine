@@ -10,7 +10,9 @@
 //! reports where the target really is (the tutor's block), the world's verdict
 //! on each move becomes dopamine, so he keeps learning in his body exactly as
 //! he did in `--life`; and the engine logs how well he is tracking.
-//! Nothing is reset while he runs.
+//! Nothing is reset while he runs, and with `--save` the whole brain is saved
+//! every minute (and at the end), so a session that is simply closed loses at
+//! most a minute of his life.
 
 use crate::bridge::{ActivityRecord, Bridge, SensorySizes, Teacher, CMD_PAUSE, CMD_RESET, CMD_RESUME};
 use crate::gpu::Gpu;
@@ -141,6 +143,7 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
     let mut sim_ms = 0.0f32;
     let mut w = Window::default();
     let mut last_report = Instant::now();
+    let mut last_save = Instant::now();
     let mut last = Instant::now();
     let period = Duration::from_secs_f32(CYCLE_MS / 1000.0);
     loop {
@@ -174,6 +177,7 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
                 _ => 0.0,
             };
             rb.reinforce_eyes(see, false, d);
+            bridge.publish_mind(r.fixating, r.slot, rb.p.wm.slots, d);
             sim_ms += CYCLE_MS;
 
             // what Unity sees: every neuron's membrane potential and spike
@@ -227,6 +231,14 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
             );
             w = Window::default();
             last_report = Instant::now();
+        }
+        if let Some(path) = save {
+            if last_save.elapsed() >= Duration::from_secs(60) {
+                if let Err(e) = rb.save(path, seed) {
+                    eprintln!("autosave failed : {path}: {e}");
+                }
+                last_save = Instant::now();
+            }
         }
         if max_cycles.is_some_and(|m| cycle >= m) {
             println!("\nreached --ticks {cycle}; stopping.");

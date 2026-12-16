@@ -86,20 +86,21 @@ bar, and lands in the status doc when it passes.
 |---|---|---|
 | A1 | Orient & track a target, two-axis gaze | `--embody` ✓ |
 | A2 | Working memory: hold a thought, rewrite it | `--memtest` ✓ |
-| A3 | **Memory-guided looking**: look where a hidden target *was* | `--recall` (finishing) |
+| A3 | **Memory-guided looking**: look where a hidden target *was* | `--recall` ✓ |
 | A4 | **Motion & prediction**: direction-selective cells; lead a moving target instead of lagging it; a *surprise* signal when the world breaks a prediction | predictive vs reactive tracking error; surprise on violations |
 | A5 | **Salience & attention**: pick the important thing out of several | accuracy with distractors vs reflex baseline |
 | A6 | **Stereo depth**: binocular disparity → near/far | depth discrimination from the two eyes |
+| A7 | **Remapping**: the memory of where something is moves with his own gaze (corollary discharge, as in primate LIP/FEF/SC) — found necessary in the body: a direction memory that ignores his own head turns keeps pointing the wrong way once he moves | memory-guided reacquisition after several self-made moves, vs. no remapping |
 
 ### Phase B — One brain, always on, in Unity
 The integration phase. Everything after it is built *into* the living brain.
 | | Milestone | Test |
 |---|---|---|
-| B1 | **Brain assembler**: compose circuits (retina, detectors, memory, gaze, motor…) into one brain from a manifest | the composed brain passes every A-test |
-| B2 | **Continuous life**: no trials — senses stream in, learning happens online, nothing is reset | skills survive and improve over hours of continuous running |
-| B3 | **Bridge v4**: reward/neuromodulator channel, eye (gaze) motor channels separate from body motion, a diagnostics channel | protocol tests |
-| B4 | **The arena** (design §7): food, hazards, interactable objects, and a **player** who can walk in (first-person controller) | windowed run with live binocular cameras |
-| B5 | **A life that persists**: auto-save on exit, resume on start, never retrained from scratch | same brain across sessions |
+| B1 | **Brain assembler**: compose circuits (retina, detectors, memory, gaze, motor…) into one brain from a manifest | the composed brain passes every A-test — **built** (`circuit.rs`; the A3 brain is assembled with it, plus fixation cells) |
+| B2 | **Continuous life**: no trials — senses stream in, learning happens online, nothing is reset | skills survive and improve over continuous running — **built** (`--life`) |
+| B3 | **Bridge v4**: reward/neuromodulator channel, eye (gaze) motor channels separate from body motion | **done** — gaze channel + teacher block; Caine's eyes in Unity drive his brain and it turns his head (`--mind`, verified with the built player) |
+| B4 | **The arena** (design §7): food, hazards, interactable objects, and a **player** who can walk in (first-person controller) | **partly**: the ball (drifts, jumps, hides) and a walk-in player who can grab it; food/hazards come with drives (D) |
+| B5 | **A life that persists**: auto-save on exit, resume on start, never retrained from scratch | **done** — `--mind` autosaves every minute; `run_caine.ps1 -Mind` resumes the same brain file; snapshots keep the learning-rate mask and region map |
 | B6 | **Mind dashboard**: what he is looking at, holding in memory, how he "feels" — read from the brain | in the Unity UI |
 
 A headless mirror of the arena lives in the engine for faster-than-realtime
@@ -153,10 +154,10 @@ Words come last; the approach (spiking speech vs a language model as his
 
 ## 5. Order of work
 
-1. Finish **A3** (memory-guided looking).
-2. **B1–B2**: one composed, continuously running brain — before more abilities,
-   so everything after is built into the real thing.
-3. **B3–B5**: bridge v4, the arena with a player, a life that persists.
-4. **A4–A6** inside the living brain, then **C → D → E → F → G**.
+1. ~~Finish **A3** (memory-guided looking).~~ done
+2. ~~**B1–B2**: one composed, continuously running brain.~~ built
+3. ~~**B3, B5**: bridge v4, a life that persists.~~ done; B4 partly (ball + player)
+4. **A7** remapping (the body showed it's needed), then **A4–A6** inside the
+   living brain, then **C → D → E → F → G**.
 
 *Living document — updated as phases land.*

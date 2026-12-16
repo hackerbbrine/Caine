@@ -40,8 +40,10 @@ namespace Caine
             for (int i = 0; i < CaineBridge.CONTROLS; i++)
                 if (_pressed[i] != 0) sb.Append(Names[i]).Append(' ');
             string held = sb.Length == 0 ? "—" : sb.ToString().TrimEnd();
+            _b.ReadMind(out bool fix, out int mem, out int dirs, out float dop);
             Debug.Log($"[Caine] status: tick {_b.Tick}  sim {_b.SimTimeMs:F0}ms  " +
-                      $"alive {_b.EngineAlive}  motorTick {_b.MotorTick}  held: {held}");
+                      $"alive {_b.EngineAlive}  motorTick {_b.MotorTick}  held: {held}  " +
+                      $"mind: fixating {fix} memory {(mem < 0 ? "-" : mem + "/" + dirs)} dopamine {dop:+0.00;-0.00;0.00}");
         }
 
         void OnDisable() => _b?.Dispose();

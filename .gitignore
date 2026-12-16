@@ -29,6 +29,9 @@ dist/
 
 # Rust / Caine Engine
 engine/target/
+engine/target*/
+# saved brains (Caine's life lives in these; not source)
+*.bin
 
 # Unity (generated)
 unity/Library/

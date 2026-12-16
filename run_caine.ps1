@@ -9,6 +9,10 @@
       ./run_caine.ps1 -Save brain.bin # save the brain when it exits
       ./run_caine.ps1 -Teach          # embodied: watch Caine learn to orient
                                        #   toward a target (deep-RL tutor)
+      ./run_caine.ps1 -Mind           # Caine's composed mind, live in his body:
+                                       #   resumes caine_mind.bin if it exists
+                                       #   (else a newborn), autosaves every minute
+      ./run_caine.ps1 -Mind -Brain other.bin   # a different saved mind
 
   Starts engine.exe (which creates the bridge), waits for the bridge to appear,
   then launches the built Unity player. Closing the player stops the engine.
@@ -18,6 +22,8 @@ param(
     [string]$Load = "",
     [string]$Save = "",
     [switch]$Teach,
+    [switch]$Mind,
+    [string]$Brain = "caine_mind.bin",
     [switch]$Rebuild
 )
 
@@ -55,7 +61,18 @@ if ($Rebuild -or -not (Test-Path $playerExe)) {
 if (Test-Path $bridge) { Remove-Item $bridge -Force }
 
 # 4. Start the engine
-if ($Teach) {
+if ($Mind) {
+    # One brain, always on: resume the saved mind (or start a newborn) and keep
+    # saving it, so his life carries over between sessions.
+    $brainPath = Join-Path $root $Brain
+    $engineArgs = @("--mind", "--save", $brainPath)
+    if (Test-Path $brainPath) {
+        $engineArgs += @("--load", $brainPath)
+        Write-Host "[run] starting engine: Caine's mind (resuming $Brain)..." -ForegroundColor Green
+    } else {
+        Write-Host "[run] starting engine: Caine's mind (newborn; will be saved to $Brain)..." -ForegroundColor Green
+    }
+} elseif ($Teach) {
     # Embodied teaching loop: the deep-RL tutor trains Caine to orient toward a
     # target. Its brain is purpose-built (small), so -Neurons/-Load/-Save are
     # not used here.

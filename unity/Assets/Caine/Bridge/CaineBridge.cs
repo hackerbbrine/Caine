@@ -157,6 +157,21 @@ namespace Caine
             return true;
         }
 
+        /// What the brain is doing (v4 mind block): fixation cells firing, the
+        /// direction the memory map holds (-1 = none; 0 = right, counter-
+        /// clockwise, `dirs` directions), and the last dopamine.
+        public bool ReadMind(out bool fixating, out int memoryDir, out int dirs, out float dopamine)
+        {
+            fixating = false; memoryDir = -1; dirs = 0; dopamine = 0f;
+            if (_acc == null || Protocol < 4) return false;
+            long m = _motorOff + 4 + 8L * CONTROLS + 4L * GAZE + 4;
+            fixating = _acc.ReadUInt32(m) != 0;
+            memoryDir = _acc.ReadInt32(m + 4);
+            dirs = (int)_acc.ReadUInt32(m + 8);
+            dopamine = _acc.ReadSingle(m + 12);
+            return true;
+        }
+
         /// Tell the engine's tutor where the target really is: its offset from
         /// the centre of gaze in [-1,1] field-of-view units (+x right, +y up),
         /// and whether Caine could see it. Never shown to the brain itself.

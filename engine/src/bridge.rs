@@ -31,6 +31,13 @@
 //!                              left, right, up, down — eye/head turns, not flight)
 //!     +68 u32 gaze_tick       (bumped once per gaze decision; Unity applies
 //!                              one step per new tick)
+//!     +72 mind block (v4): what the brain is doing, read from its neurons —
+//!         for a dashboard, never animation:
+//!         +72 u32 fixating     (fixation cells firing: the target is foveated)
+//!         +76 i32 memory_dir   (-1 = nothing held; else the direction the
+//!                               memory map holds, 0 = right, counter-clockwise)
+//!         +80 u32 memory_dirs  (how many directions the map has)
+//!         +84 f32 dopamine     (the last dopamine, signed)
 //!
 //! Sync is flag-based (newest-wins): engine writes the non-fresh buffer, then
 //! atomically flips write_buffer_index and bumps tick_counter. Unity always
@@ -74,7 +81,9 @@ const O_TEACH_VIS: usize = 0x90;
 
 /// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32)
 /// + gaze[4](f32) + gaze_tick(u32).
-const MOTOR_BYTES: usize = 4 + 4 * N_CONTROLS + 4 * N_CONTROLS + 4 * GAZE + 4;
+const MOTOR_BYTES: usize = 4 + 4 * N_CONTROLS + 4 * N_CONTROLS + 4 * GAZE + 4 + MIND_BYTES;
+const MIND_BYTES: usize = 16;
+const O_MIND: usize = O_GAZE + 4 * GAZE + 4; // within the motor region
 const O_GAZE: usize = 4 + 8 * N_CONTROLS; // within the motor region
 pub const GAZE: usize = 4;
 
@@ -280,6 +289,15 @@ impl Bridge {
         }
         let tick = self.get_u32(base + 4 * GAZE).wrapping_add(1);
         self.put_u32(base + 4 * GAZE, tick); // last: marks the decision complete
+    }
+
+    /// Publish what the brain is doing (the dashboard block).
+    pub fn publish_mind(&mut self, fixating: bool, memory_dir: Option<usize>, memory_dirs: usize, dopamine: f32) {
+        let base = self.motor_off + O_MIND;
+        self.put_u32(base, fixating as u32);
+        self.put_u32(base + 4, memory_dir.map(|d| d as i32).unwrap_or(-1) as u32);
+        self.put_u32(base + 8, memory_dirs as u32);
+        self.put_f32(base + 12, dopamine);
     }
 
     /// The tutor's view of the target, if Unity is writing it.

@@ -100,6 +100,8 @@ namespace Caine
             wander.around = caine.transform;
             wander.distance = 6f;
             gaze.eye = sense.leftEye;
+            var mindPanel = caine.AddComponent<CaineMindPanel>();
+            mindPanel.eye = sense.leftEye;
             gaze.target = ball.transform;
             player.ball = wander;
 
