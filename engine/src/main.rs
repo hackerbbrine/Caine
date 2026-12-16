@@ -18,6 +18,7 @@ mod mind;
 mod recall;
 mod rng;
 mod sensory;
+mod wmreceptor;
 mod snapshot;
 mod teacher;
 mod world;
@@ -49,6 +50,7 @@ struct Args {
     teachtest: bool,
     embody: bool,
     memtest: bool,
+    wmreceptor: bool,
     recall: bool,
     life: bool,
     mind: bool,
@@ -84,6 +86,7 @@ fn print_usage() {
            --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --memtest      working memory: a recurrent attractor holds a thought\n  \
+           --wmreceptor   working memory with receptor-based synapses vs legacy (switch speed, stability)\n  \
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
            --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
            --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
@@ -119,6 +122,7 @@ fn parse_args() -> Args {
         teachtest: false,
         embody: false,
         memtest: false,
+        wmreceptor: false,
         recall: false,
         life: false,
         mind: false,
@@ -141,6 +145,7 @@ fn parse_args() -> Args {
             "--teachtest" => a.teachtest = true,
             "--embody" => a.embody = true,
             "--memtest" => a.memtest = true,
+            "--wmreceptor" => a.wmreceptor = true,
             "--recall" => a.recall = true,
             "--life" => a.life = true,
             "--mind" => a.mind = true,
@@ -1979,6 +1984,17 @@ fn main() {
     }
     if args.memtest {
         memtest(&gpu, &cfg);
+        return;
+    }
+    if args.wmreceptor {
+        let (p, wb) = wm_default();
+        let syn = wmreceptor::Synapses {
+            tau_slow: wb.tau_syn,
+            bg_sigma: wb.bg_sigma,
+            std_u: wb.std_u,
+            std_tau_rec: wb.std_tau_rec,
+        };
+        wmreceptor::run(&gpu, cfg.seed, p, syn);
         return;
     }
     if args.mind {
