@@ -71,10 +71,23 @@ namespace Caine
             // occluded only by what the eyes can actually see (their culling mask)
             if (Physics.Linecast(eye.transform.position, target.position, out var hit, eye.cullingMask, QueryTriggerInteraction.Ignore))
                 clear = hit.transform == target || hit.transform.IsChildOf(target);
-            if (vp.z <= 0f) { tx = Mathf.Sign(tx) * 1f; ty = Mathf.Sign(ty) * 1f; } // behind: far off
+            if (vp.z <= 0f)
+            {
+                // Behind the eye the projection mirrors x and y, so take the side
+                // from the target's direction in the eye's own frame: far off to
+                // that side, at its true elevation (in the same FOV units).
+                Vector3 d = eye.transform.InverseTransformDirection(target.position - eye.transform.position);
+                tx = d.x >= 0f ? 1f : -1f;
+                float tanHalfV = Mathf.Tan(eye.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                ty = d.y / (Mathf.Max(Mathf.Abs(d.z), 1e-3f) * tanHalfV);
+            }
             _b.WriteTeacher(Mathf.Clamp(tx, -1f, 1f), Mathf.Clamp(ty, -1f, 1f), shown && inView && clear);
         }
 
-        void OnDisable() => _b?.Dispose();
+        void OnDisable()
+        {
+            _b?.ClearTeacher(); // the engine must not keep learning from our last reading
+            _b?.Dispose();
+        }
     }
 }

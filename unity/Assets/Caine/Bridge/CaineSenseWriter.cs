@@ -39,11 +39,19 @@ namespace Caine
 
         void TryOpen()
         {
-            if (_b.Open()) Setup();
+            if (!_b.Open()) return;
+            // A bridge file left by an engine that has exited: don't set up
+            // eyes for it (this retries every second until an engine is there).
+            if (!_b.EngineAlive) { _b.Close(); return; }
+            Setup();
         }
 
+        // Called on every (re)connection: the engine may have restarted with a
+        // different retina, so rebuild — but free the old textures first, or
+        // each reconnect leaks two render textures and a Texture2D.
         void Setup()
         {
+            FreeEyes();
             _w = Mathf.Max(1, _b.EyeW);
             _h = Mathf.Max(1, _b.EyeH);
             _ss = Mathf.Max(1, supersample);
@@ -118,10 +126,20 @@ namespace Caine
             }
         }
 
+        void FreeEyes()
+        {
+            if (leftEye && leftEye.targetTexture == _rtL) leftEye.targetTexture = null;
+            if (rightEye && rightEye.targetTexture == _rtR) rightEye.targetTexture = null;
+            if (_rtL) { _rtL.Release(); Destroy(_rtL); }
+            if (_rtR) { _rtR.Release(); Destroy(_rtR); }
+            if (_tex) Destroy(_tex);
+            _rtL = _rtR = null;
+            _tex = null;
+        }
+
         void OnDisable()
         {
-            if (_rtL) _rtL.Release();
-            if (_rtR) _rtR.Release();
+            FreeEyes();
             _b?.Dispose();
         }
     }

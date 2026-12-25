@@ -9,12 +9,14 @@
 //! decision comes out (one step left/right/up/down, or none). If Unity also
 //! reports where the target really is (the tutor's block), the world's verdict
 //! on each move becomes dopamine, so he keeps learning in his body exactly as
-//! he did in `--life`; and the engine logs how well he is tracking.
+//! he did in `--life`; and the engine logs how well he is tracking. When no
+//! fresh eye frame has arrived for 250 ms (Unity stopped, paused or lost
+//! focus) his eyes go dark and he neither learns nor explores.
 //! Nothing is reset while he runs, and with `--save` the whole brain is saved
 //! every minute (and at the end), so a session that is simply closed loses at
 //! most a minute of his life.
 
-use crate::bridge::{ActivityRecord, Bridge, SensorySizes, Teacher, CMD_PAUSE, CMD_RESET, CMD_RESUME};
+use crate::bridge::{ActivityRecord, Bridge, SensorySizes, Teacher, CMD_PAUSE, CMD_QUIT, CMD_RESET, CMD_RESUME};
 use crate::gpu::Gpu;
 use crate::life::{CYCLE_MS, DOPAMINE, EXPLORE};
 use crate::recall::{self, RecallBrain, K};
@@ -23,6 +25,10 @@ use std::time::{Duration, Instant};
 
 const STEP: f32 = 0.18; // one gaze step in field-of-view units (the practice world's gain)
 const ON_TARGET: f32 = 0.12;
+/// How old the newest eye frame (and tutor reading) may be. Past this, Unity
+/// has stopped, paused or lost focus: the eyes go dark, and nothing is learned
+/// or explored — the world is no longer answering his moves.
+const FRESH: Duration = Duration::from_millis(250);
 
 /// The world's verdict on a gaze move, from the tutor's view of the target:
 /// how much closer to the centre of gaze it brings the target (≈[-1,1]).
@@ -134,13 +140,16 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
     let mut records: Vec<ActivityRecord> =
         positions(&rb).into_iter().map(|pos| ActivityRecord { pos, v: -65.0, spike: 0 }).collect();
     println!("waiting     : start the Unity player (or press Play); eyes are dark until it connects");
-    println!("running     : one gaze decision every {CYCLE_MS:.0} ms; Ctrl-C to stop\n");
+    println!("running     : one gaze decision every {CYCLE_MS:.0} ms; Ctrl-C to stop (and save)\n");
+    stop::install();
 
     let mut rng = Rng::new(seed ^ 0x3171D);
     let mut eyes: Option<(Vec<f32>, Vec<f32>)> = None;
+    let mut last_frame: Option<Instant> = None;
+    let mut last_teacher: Option<(Teacher, Instant)> = None;
     let mut paused = false;
     let mut cycle: u64 = 0;
-    let mut sim_ms = 0.0f32;
+    let mut sim_ms = 0.0f64; // f64: an f32 stops advancing by 52 ms after ~12 days
     let mut w = Window::default();
     let mut last_report = Instant::now();
     let mut last_save = Instant::now();
@@ -148,20 +157,43 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
     let period = Duration::from_secs_f32(CYCLE_MS / 1000.0);
     loop {
         let t0 = Instant::now();
+        bridge.heartbeat();
+        if stop::requested() {
+            println!("\nstop requested (Ctrl-C / console closed); stopping.");
+            break;
+        }
         match bridge.take_command() {
             CMD_PAUSE => paused = true,
             CMD_RESUME => paused = false,
             CMD_RESET => rb.forget(),
+            CMD_QUIT => {
+                println!("\nquit requested over the bridge; stopping.");
+                break;
+            }
             _ => {}
         }
         if !paused {
             if let Some(raw) = bridge.read_senses() {
                 if raw.eye_l.len() == rb.l.n_eye && raw.eye_r.len() == rb.l.n_eye {
                     eyes = Some((raw.eye_l, raw.eye_r));
+                    last_frame = Some(Instant::now());
                     w.frames += 1;
                 }
             }
-            let teacher = bridge.read_teacher();
+            if let Some(t) = bridge.read_teacher() {
+                last_teacher = Some((t, Instant::now()));
+            }
+            // No fresh frame: don't keep looking at (and learning from) the
+            // last one; with no fresh tutor either, the verdict would be on a
+            // target that is no longer where the reading says.
+            let fresh = last_frame.is_some_and(|at| at.elapsed() <= FRESH);
+            if !fresh {
+                eyes = None;
+            }
+            let teacher = match last_teacher {
+                Some((t, at)) if fresh && at.elapsed() <= FRESH => Some(t),
+                _ => None,
+            };
             let learning = teacher.is_some();
             let babble = if learning && rng.f32() < EXPLORE {
                 Some((rng.f32() * K as f32) as usize % K)
@@ -178,7 +210,7 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
             };
             rb.reinforce_eyes(see, false, d);
             bridge.publish_mind(r.fixating, r.slot, rb.p.wm.slots, d);
-            sim_ms += CYCLE_MS;
+            sim_ms += CYCLE_MS as f64;
 
             // what Unity sees: every neuron's membrane potential and spike
             let v = rb.brain.read_v();
@@ -187,7 +219,7 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
                 rec.v = vv;
                 rec.spike = s;
             }
-            bridge.publish(&records, sim_ms, last.elapsed().as_secs_f32() * 1000.0);
+            bridge.publish(&records, sim_ms as f32, last.elapsed().as_secs_f32() * 1000.0);
             last = Instant::now();
 
             w.cycles += 1;
@@ -254,6 +286,58 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
             Err(e) => eprintln!("save failed : {path}: {e}"),
         }
     }
+    drop(bridge); // clears the alive flag, so Unity sees him stop
+    stop::finished();
+}
+
+/// Ctrl-C, Ctrl-Break and closing the console stop the loop cleanly instead of
+/// killing the process, so the final save runs and the bridge's alive flag is
+/// cleared. A second Ctrl-C kills as before (in case the loop is stuck).
+mod stop {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+
+    pub fn finished() {
+        FINISHED.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    pub fn install() {
+        type Handler = unsafe extern "system" fn(u32) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<Handler>, add: i32) -> i32;
+        }
+        const CTRL_C: u32 = 0;
+        const CTRL_BREAK: u32 = 1;
+        unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
+            let again = REQUESTED.swap(true, Ordering::SeqCst);
+            if kind == CTRL_C || kind == CTRL_BREAK {
+                return if again { 0 } else { 1 }; // 0: default handler (exit)
+            }
+            // Console closed, logoff or shutdown: Windows ends the process
+            // when this returns (or after ~5 s), so wait here for the save.
+            for _ in 0..45 {
+                if FINISHED.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            1
+        }
+        if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0 {
+            eprintln!("warning     : no Ctrl-C handler; stopping with Ctrl-C will not save");
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn install() {}
 }
 
 #[cfg(test)]

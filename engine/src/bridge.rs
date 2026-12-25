@@ -3,7 +3,10 @@
 //! Layout (little-endian):
 //!   0x00 u32 magic = "CAIN"      0x14 u32 activity_stride_bytes
 //!   0x04 u32 protocol_version    0x18 u32 write_buffer_index (fresh buffer: 0/1)
-//!   0x08 u32 tick_counter        0x1C u32 reserved
+//!   0x08 u32 tick_counter        0x1C u32 heartbeat (0 = not kept; else
+//!                                         bumped every loop, even paused —
+//!                                         a frozen one means the engine was
+//!                                         killed with the alive flag still set)
 //!   0x0C u32 flags               0x20 f32 sim_time_ms
 //!   0x10 u32 neuron_count        0x24 f32 wall_dt_ms
 //!   0x28 u32 sensory_region_offset  0x2C u32 sense_vec_floats
@@ -12,11 +15,17 @@
 //!   0x80 u32 command (Unity→engine)
 //!   0x84 teacher block (Unity→engine, protocol v4): where the target really
 //!        is, for the tutor and for logging — never shown to the brain:
-//!        0x84 u32 teacher_valid (1 = fields below are current)
+//!        0x84 u32 teacher_valid (Unity sets 1 after each write and 0 when it
+//!                                stops; the engine reads & clears it, so a
+//!                                reading is never used twice)
 //!        0x88 f32 tx  0x8C f32 ty  (target offset from the centre of gaze,
 //!                                   [-1,1] across the eye's field of view;
 //!                                   +x right, +y up)
 //!        0x90 f32 visible (1 = in view and unoccluded)
+//!   0x94 u32 sense_seq (Unity→engine): Unity makes it odd before writing the
+//!        sensory region and even again after; the engine drops a frame whose
+//!        sense_seq was odd or changed while it read (a torn frame). Writers
+//!        that never touch it (0) are read as before.
 //!   activity buffer 0, then activity buffer 1 (neuron_count records each)
 //!   sensory region (Unity→engine, protocol v2):
 //!     +0  u32 valid (Unity sets 1 when fresh; engine reads & clears)
@@ -65,6 +74,7 @@ const O_FLAGS: usize = 0x0C;
 const O_NCOUNT: usize = 0x10;
 const O_STRIDE: usize = 0x14;
 const O_WBUF: usize = 0x18;
+const O_HEARTBEAT: usize = 0x1C;
 const O_SIMT: usize = 0x20;
 const O_WDT: usize = 0x24;
 const O_SENS_OFF: usize = 0x28;
@@ -78,6 +88,7 @@ const O_TEACH_VALID: usize = 0x84;
 const O_TEACH_TX: usize = 0x88;
 const O_TEACH_TY: usize = 0x8C;
 const O_TEACH_VIS: usize = 0x90;
+const O_SENSE_SEQ: usize = 0x94;
 
 /// Motor region byte size: tick(u32) + activation[6](f32) + pressed[6](u32)
 /// + gaze[4](f32) + gaze_tick(u32).
@@ -102,6 +113,9 @@ pub const CMD_NONE: u32 = 0;
 pub const CMD_PAUSE: u32 = 1;
 pub const CMD_RESUME: u32 = 2;
 pub const CMD_RESET: u32 = 3;
+/// Stop cleanly (`--mind` saves the brain first). Sent by run_caine.ps1 when
+/// the player closes; modes that do not handle it ignore it.
+pub const CMD_QUIT: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -181,6 +195,8 @@ impl Bridge {
         b.put_u32(O_NCOUNT, neuron_count);
         b.put_u32(O_STRIDE, REC_SIZE as u32);
         b.put_u32(O_WBUF, 0);
+        b.put_u32(O_HEARTBEAT, 0);
+        b.put_u32(O_SENSE_SEQ, 0);
         b.put_u32(O_SENS_OFF, sens_off as u32);
         b.put_u32(O_SENS_VEC, sens.sense_vec as u32);
         b.put_u32(O_SENS_AUD, sens.audio as u32);
@@ -226,22 +242,45 @@ impl Bridge {
 
     /// Consume senses written by Unity, if any (clears the valid flag).
     /// Returns None when no fresh senses are present — caller uses synthetic input.
+    /// A frame Unity overwrote while it was being read (sense_seq odd or
+    /// changed) is skipped — retried a few times, then left for next cycle.
     pub fn read_senses(&mut self) -> Option<RawSenses> {
+        use std::sync::atomic::{fence, Ordering};
         let base = self.sens_off;
-        if self.get_u32(base) != 1 {
-            return None;
+        for _ in 0..4 {
+            if self.get_u32(base) != 1 {
+                return None;
+            }
+            let seq = self.get_u32(O_SENSE_SEQ);
+            if seq & 1 == 1 {
+                std::thread::yield_now(); // Unity is mid-write
+                continue;
+            }
+            fence(Ordering::SeqCst);
+            let s = self.sens;
+            let mut off = base + 4;
+            let sense_value = if s.sense_vec > 0 { self.get_f32(off) } else { 0.0 };
+            off += 4 * s.sense_vec;
+            let audio = self.get_f32_vec(off, s.audio);
+            off += 4 * s.audio;
+            let eye_l = self.get_f32_vec(off, s.eye());
+            off += 4 * s.eye();
+            let eye_r = self.get_f32_vec(off, s.eye());
+            fence(Ordering::SeqCst);
+            if self.get_u32(O_SENSE_SEQ) != seq {
+                continue; // torn: Unity started the next frame while we read
+            }
+            self.put_u32(base, 0); // consumed
+            return Some(RawSenses { sense_value, audio, eye_l, eye_r });
         }
-        let s = self.sens;
-        let mut off = base + 4;
-        let sense_value = if s.sense_vec > 0 { self.get_f32(off) } else { 0.0 };
-        off += 4 * s.sense_vec;
-        let audio = self.get_f32_vec(off, s.audio);
-        off += 4 * s.audio;
-        let eye_l = self.get_f32_vec(off, s.eye());
-        off += 4 * s.eye();
-        let eye_r = self.get_f32_vec(off, s.eye());
-        self.put_u32(base, 0); // consumed
-        Some(RawSenses { sense_value, audio, eye_l, eye_r })
+        None
+    }
+
+    /// Bump the heartbeat: call every loop iteration (also while paused), so
+    /// Unity can tell a live engine from one killed with the alive flag set.
+    pub fn heartbeat(&mut self) {
+        let hb = self.get_u32(O_HEARTBEAT).wrapping_add(1).max(1); // 0 = not kept
+        self.put_u32(O_HEARTBEAT, hb);
     }
 
     /// Read (and clear) a pending command from Unity.
@@ -300,16 +339,20 @@ impl Bridge {
         self.put_f32(base + 12, dopamine);
     }
 
-    /// The tutor's view of the target, if Unity is writing it.
-    pub fn read_teacher(&self) -> Option<Teacher> {
+    /// Consume the tutor's view of the target, if Unity wrote one since the
+    /// last read (clears the valid flag, like `read_senses`). A reading left
+    /// behind by a Unity that has stopped is therefore never reused.
+    pub fn read_teacher(&mut self) -> Option<Teacher> {
         if self.get_u32(O_TEACH_VALID) != 1 {
             return None;
         }
-        Some(Teacher {
+        let t = Teacher {
             tx: self.get_f32(O_TEACH_TX),
             ty: self.get_f32(O_TEACH_TY),
             visible: self.get_f32(O_TEACH_VIS) > 0.5,
-        })
+        };
+        self.put_u32(O_TEACH_VALID, 0); // consumed
+        Some(t)
     }
 }
 

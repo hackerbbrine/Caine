@@ -1,8 +1,11 @@
 // Caine Engine ↔ Unity shared-memory bridge client (protocol v4).
 // File-backed mmap at %TEMP%/caine_bridge.shm. See docs/UNITY_INTEGRATION.md.
 //   - activity (engine→Unity): double-buffered, newest-wins by write_buffer_index
-//   - sensory region (Unity→engine): write senses, set valid=1
-//   - teacher block (Unity→engine, v4): where the target really is (tutor only)
+//   - sensory region (Unity→engine): write senses, set valid=1; sense_seq
+//     (0x94) is odd while writing so the engine can drop a torn frame
+//   - heartbeat (0x1C, engine→Unity): a frozen non-zero one = engine killed
+//   - teacher block (Unity→engine, v4): where the target really is (tutor only);
+//                                       valid=1 per write, engine reads & clears
 //   - motor region  (engine→Unity): motor_tick, activation[6], pressed[6],
 //                                   gaze[4], gaze_tick (v4)
 
@@ -10,6 +13,7 @@ using System;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
+using System.Threading;
 using UnityEngine;
 
 namespace Caine
@@ -35,9 +39,19 @@ namespace Caine
                    O_SENS_OFF = 0x28, O_SENS_VEC = 0x2C, O_SENS_AUD = 0x30,
                    O_SENS_EW = 0x34, O_SENS_EH = 0x38, O_MOTOR_OFF = 0x3C,
                    O_COMMAND = 0x80, O_PROTO = 0x04,
-                   O_TEACH_VALID = 0x84, O_TEACH_TX = 0x88, O_TEACH_TY = 0x8C, O_TEACH_VIS = 0x90;
+                   O_TEACH_VALID = 0x84, O_TEACH_TX = 0x88, O_TEACH_TY = 0x8C, O_TEACH_VIS = 0x90,
+                   O_HEARTBEAT = 0x1C, O_SENSE_SEQ = 0x94;
 
-        public const uint CMD_NONE = 0, CMD_PAUSE = 1, CMD_RESUME = 2, CMD_RESET = 3;
+        // Engine heartbeat (0x1C): engines that keep one (--mind) bump it every
+        // loop. If it stops changing while the alive flag is still set, the
+        // engine was killed without clearing the flag. Shared by every bridge
+        // instance (they all map the same file), so a reopen of a dead file is
+        // recognised at once instead of after another timeout.
+        const float HeartbeatTimeout = 3f; // seconds (an autosave takes well under 1 s)
+        static uint s_heartbeat;
+        static float s_heartbeatSeen = -1f;
+
+        public const uint CMD_NONE = 0, CMD_PAUSE = 1, CMD_RESUME = 2, CMD_RESET = 3, CMD_QUIT = 4;
 
         MemoryMappedFile _mmf;
         MemoryMappedViewAccessor _acc;
@@ -72,7 +86,7 @@ namespace Caine
             if (_acc.ReadUInt32(0x00) != MAGIC) { Debug.LogWarning("[Caine] bad magic"); Close(); return false; }
 
             Protocol = _acc.ReadUInt32(O_PROTO);
-            EngineAlive = (_acc.ReadUInt32(O_FLAGS) & 1) != 0;
+            EngineAlive = ReadAlive();
             NeuronCount = (int)_acc.ReadUInt32(O_NCOUNT);
             SenseVecN = (int)_acc.ReadUInt32(O_SENS_VEC);
             AudioSamples = (int)_acc.ReadUInt32(O_SENS_AUD);
@@ -92,7 +106,7 @@ namespace Caine
         public bool ReadFrame(ActivityRecord[] dest)
         {
             if (_acc == null) return false;
-            EngineAlive = (_acc.ReadUInt32(O_FLAGS) & 1) != 0;
+            EngineAlive = ReadAlive();
             uint tick = _acc.ReadUInt32(O_TICK);
             SimTimeMs = _acc.ReadSingle(O_SIMT);
             long baseOff = _acc.ReadUInt32(O_WBUF) == 0 ? _act0 : _act1;
@@ -107,17 +121,34 @@ namespace Caine
         public bool Poll()
         {
             if (_acc == null) return false;
-            EngineAlive = (_acc.ReadUInt32(O_FLAGS) & 1) != 0;
+            EngineAlive = ReadAlive();
             Tick = _acc.ReadUInt32(O_TICK);
             SimTimeMs = _acc.ReadSingle(O_SIMT);
             return true;
         }
 
+        // The alive flag, unless the engine's heartbeat has frozen (killed with
+        // the flag still set). Engines that keep no heartbeat (0): the flag alone.
+        bool ReadAlive()
+        {
+            if ((_acc.ReadUInt32(O_FLAGS) & 1) == 0) return false;
+            uint hb = _acc.ReadUInt32(O_HEARTBEAT);
+            if (hb == 0) return true;
+            float now = Time.realtimeSinceStartup;
+            if (hb != s_heartbeat || s_heartbeatSeen < 0f) { s_heartbeat = hb; s_heartbeatSeen = now; }
+            return now - s_heartbeatSeen < HeartbeatTimeout;
+        }
+
         /// Write Caine's senses to the engine. Arrays may be null to skip a field;
         /// non-null arrays must match the header sizes. Sets valid=1 last.
+        /// sense_seq (0x94) is odd while writing, so the engine can drop a
+        /// frame it read half-overwritten.
         public void WriteSenses(float[] senseVec, float[] audio, float[] eyeL, float[] eyeR)
         {
             if (_acc == null) return;
+            uint seq = _acc.ReadUInt32(O_SENSE_SEQ) & ~1u;
+            _acc.Write(O_SENSE_SEQ, seq + 1); // odd: writing
+            Thread.MemoryBarrier();
             long off = _sensOff + 4; // skip valid
             if (senseVec != null && SenseVecN > 0) _acc.WriteArray(off, senseVec, 0, SenseVecN);
             off += 4L * SenseVecN;
@@ -127,6 +158,8 @@ namespace Caine
             if (eyeL != null && eye > 0) _acc.WriteArray(off, eyeL, 0, eye);
             off += 4L * eye;
             if (eyeR != null && eye > 0) _acc.WriteArray(off, eyeR, 0, eye);
+            Thread.MemoryBarrier();
+            _acc.Write(O_SENSE_SEQ, seq + 2); // even: complete
             _acc.Write(_sensOff, (uint)1); // mark fresh (engine consumes & clears)
         }
 
@@ -152,7 +185,16 @@ namespace Caine
             long g = _motorOff + 4 + 8L * CONTROLS;
             uint tick = _acc.ReadUInt32(g + 4L * GAZE);
             if (tick == GazeTick) return false;
-            _acc.ReadArray(g, gaze, 0, GAZE);
+            // The engine writes the decision, then bumps the tick. If it
+            // published again while we read, read again: otherwise the newer
+            // decision would be kept under the older tick and applied twice.
+            for (int tries = 0; tries < 3; tries++)
+            {
+                _acc.ReadArray(g, gaze, 0, GAZE);
+                uint after = _acc.ReadUInt32(g + 4L * GAZE);
+                if (after == tick) break;
+                tick = after;
+            }
             GazeTick = tick;
             return true;
         }
@@ -182,6 +224,15 @@ namespace Caine
             _acc.Write(O_TEACH_TY, ty);
             _acc.Write(O_TEACH_VIS, visible ? 1f : 0f);
             _acc.Write(O_TEACH_VALID, (uint)1);
+        }
+
+        /// Withdraw the tutor's reading (call when the teacher stops writing),
+        /// so the engine never acts on a stale one. The engine also clears it
+        /// each time it reads.
+        public void ClearTeacher()
+        {
+            if (_acc == null || Protocol < 4) return;
+            _acc.Write(O_TEACH_VALID, (uint)0);
         }
 
         public void SendCommand(uint cmd) => _acc?.Write(O_COMMAND, cmd);

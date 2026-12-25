@@ -299,18 +299,32 @@ impl RecallBrain {
 
     /// Resume a brain saved by `save` (same layout and parameters).
     pub fn load(gpu: &Gpu, path: &str) -> std::io::Result<Self> {
-        let snap = crate::snapshot::load(path)?;
+        let mut snap = crate::snapshot::load(path)?;
         let (l, p) = default_params();
         let rb = RecallBrain::new(gpu, l, p, snap.seed);
-        let same = snap.n as usize == l.n
-            && snap.offsets == rb.wiring.conn.offsets
-            && snap.pre_index == rb.wiring.conn.pre_index
-            && snap.regions == rb.wiring.regions;
-        if !same {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "snapshot wiring does not match this engine's memory-guided orienting brain",
+        let bad = |why: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+        if snap.n as usize != l.n {
+            return bad(format!(
+                "snapshot has {} neurons, this engine's memory-guided orienting brain has {} \
+                 (saved by an older build — e.g. before the fixation cells; retrain with --recall --save)",
+                snap.n, l.n
             ));
+        }
+        if snap.offsets != rb.wiring.conn.offsets || snap.pre_index != rb.wiring.conn.pre_index {
+            return bad("snapshot wiring differs from this engine's memory-guided orienting brain \
+                        (same size, different synapses; retrain with --recall --save)"
+                .to_string());
+        }
+        // Snapshots older than v4 carry no region map and no learning-rate
+        // mask (they load with the mask all 1). With identical wiring they are
+        // the same brain: keep this engine's mask, or every innate, frozen
+        // pathway would wake up plastic.
+        let legacy = snap.regions.is_empty();
+        if !legacy && snap.regions != rb.wiring.regions {
+            return bad("snapshot region map differs from this engine's brain".to_string());
+        }
+        if legacy {
+            snap.state.plastic_mask = rb.wiring.mask.clone();
         }
         rb.brain.restore(&snap.state);
         Ok(rb)

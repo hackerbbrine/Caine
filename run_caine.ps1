@@ -15,7 +15,8 @@
       ./run_caine.ps1 -Mind -Brain other.bin   # a different saved mind
 
   Starts engine.exe (which creates the bridge), waits for the bridge to appear,
-  then launches the built Unity player. Closing the player stops the engine.
+  then launches the built Unity player. Closing the player stops the engine
+  (-Mind: it saves the brain first).
 #>
 param(
     [int]$Neurons = 50000,
@@ -98,11 +99,29 @@ while (-not (Test-Path $bridge)) {
 }
 Write-Host "[run] bridge up. launching Caine's body..." -ForegroundColor Green
 
-# 6. Launch the player (windowed) and wait for the user to close it
-& $playerExe -screen-width 1280 -screen-height 720 -screen-fullscreen 0
+# 6. Launch the player (windowed) and wait for the user to close it. The player
+#    is a GUI program, and PowerShell's `&` does not wait for those: wait on
+#    the process itself, or the engine would be stopped the moment it starts.
+$player = Start-Process -FilePath $playerExe -PassThru `
+    -ArgumentList @("-screen-width", "1280", "-screen-height", "720", "-screen-fullscreen", "0")
+$player.WaitForExit()
 
-# 7. Player closed → stop the engine
+# 7. Player closed → stop the engine. Ask it to quit over the bridge first
+#    (command 4 = quit at 0x80), so --mind saves the brain on its way out; force
+#    it only if it is still running after that (other modes ignore the command).
 Write-Host "[run] player closed; stopping engine." -ForegroundColor Cyan
-if (-not $engine.HasExited) { Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue }
+if (-not $engine.HasExited) {
+    try {
+        $fs = [System.IO.File]::Open($bridge, 'Open', 'ReadWrite', 'ReadWrite')
+        try {
+            $fs.Position = 0x80
+            $fs.Write([BitConverter]::GetBytes([uint32]4), 0, 4)
+            $fs.Flush()
+        } finally { $fs.Close() }
+    } catch { }
+    if (-not $engine.WaitForExit(15000)) {
+        Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
+    }
+}
 if (Test-Path $bridge) { Remove-Item $bridge -Force -ErrorAction SilentlyContinue }
 Write-Host "[run] done." -ForegroundColor Cyan
