@@ -30,7 +30,7 @@ struct Params {
     // short-term synaptic depression (excitatory); std_u = 0 → off, bit-exact
     std_u: f32,
     std_tau_rec: f32,
-    _p3: u32,
+    tau_syn_mid: f32, // synaptic decay for type 4 (was padding: layout unchanged)
 }
 
 // byte offset of `reward` within Params (field index 14 → 14*4).
@@ -116,6 +116,16 @@ pub const T_RS: u32 = 0;
 pub const T_FS: u32 = 1;
 pub const T_RS_MEM: u32 = 2;
 pub const T_FS_MEM: u32 = 3;
+/// Type 4: RS with medium-speed synapses (`TAU_SYN_MID`), no depression. For
+/// cells that must report a *state* — "is this memory cell held?" — smoothly
+/// enough to ignore single-spike kicks and onset bursts, yet quickly enough to
+/// stop reporting it within a few tens of ms once the state is gone.
+pub const T_RS_MID: u32 = 4;
+
+/// Synaptic decay (ms) of type-4 cells: a fixed property of the type, like its
+/// Izhikevich parameters (so snapshots need no new field).
+pub const TAU_SYN_MID: f32 = 100.0;
+
 
 fn default_param_table() -> Vec<[f32; 4]> {
     vec![
@@ -123,6 +133,7 @@ fn default_param_table() -> Vec<[f32; 4]> {
         [0.10, 0.2, -65.0, 2.0], // 1: FS inhibitory
         [0.02, 0.2, -65.0, 8.0], // 2: RS excitatory, memory cell (slow synapses + STD)
         [0.10, 0.2, -65.0, 2.0], // 3: FS inhibitory, memory pool (slow synapses)
+        [0.02, 0.2, -65.0, 8.0], // 4: RS excitatory, medium synapses (TAU_SYN_MID)
     ]
 }
 
@@ -370,7 +381,7 @@ impl Brain {
             plastic: sc.plastic as u32,
             std_u: sc.std_u,
             std_tau_rec: sc.std_tau_rec,
-            _p3: 0,
+            tau_syn_mid: TAU_SYN_MID,
         };
         assert!(
             sc.std_u == 0.0 || (sc.std_u > 0.0 && sc.std_u < 1.0 && sc.std_tau_rec >= sc.dt),

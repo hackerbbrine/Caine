@@ -32,7 +32,7 @@ struct Params {
     // ── short-term synaptic depression (Tsodyks–Markram), excitatory only ──
     std_u: f32,       // fraction of resources used per spike (0 = STD off)
     std_tau_rec: f32, // resource recovery time constant (ms)
-    _p3: u32,
+    tau_syn_mid: f32, // synaptic decay for type 4 (RS, medium synapses)
 };
 
 @group(0) @binding(0)  var<uniform> P: Params;
@@ -109,7 +109,8 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     // memory cells integrate slowly; everything else keeps the fast default
-    let tau = select(P.tau_syn, P.tau_syn_slow, type_id[i] >= 2u);
+    let t = type_id[i];
+    let tau = select(select(P.tau_syn, P.tau_syn_slow, t >= 2u), P.tau_syn_mid, t == 4u);
     let decay = exp(-P.dt / tau);
     i_syn[i] = i_syn[i] * decay + acc;
 }

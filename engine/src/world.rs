@@ -26,7 +26,8 @@ pub struct OrientWorld {
     pub ty: f32, // target vertical offset,                     [-1,1]; + = up
     pub w: usize,
     pub h: usize,
-    gain: f32,        // gaze shift per unit action per step
+    gain: f32,        // gaze shift per unit action per step (horizontal)
+    gain_y: f32,      // ... vertical (equal to `gain` unless set by `set_steps`)
     spot_sigma: f32,  // target blob radius in pixels
     center_eps: f32,  // |offset| below this counts as "on target"
     rng: Rng,
@@ -56,6 +57,7 @@ impl OrientWorld {
             w,
             h,
             gain: 0.18,
+            gain_y: 0.18,
             spot_sigma: (w.min(h) as f32) * 0.16,
             center_eps: 0.12,
             rng: Rng::new(seed ^ 0x_C0FFEE_u64),
@@ -200,7 +202,20 @@ impl OrientWorld {
         let net_h = act[1] - act[0]; // right − left
         let net_v = act[2] - act[3]; // up − down
         self.tx = (self.tx - net_h * self.gain).clamp(-1.0, 1.0);
-        self.ty = (self.ty - net_v * self.gain).clamp(-1.0, 1.0);
+        self.ty = (self.ty - net_v * self.gain_y).clamp(-1.0, 1.0);
+    }
+
+    /// Set the gaze step per axis (field-of-view units). `retina_steps` makes one
+    /// step move the image by exactly one retinal pixel — what a retinotopic
+    /// memory map needs to be remapped by whole cells.
+    pub fn set_steps(&mut self, gx: f32, gy: f32) {
+        self.gain = gx;
+        self.gain_y = gy;
+    }
+
+    /// One retinal pixel per gaze step, per axis.
+    pub fn retina_steps(&self) -> (f32, f32) {
+        (2.0 / (self.w - 1) as f32, 2.0 / (self.h - 1) as f32)
     }
 
     /// Nudge the target by a small random walk — the world moving on its own, so
@@ -217,7 +232,7 @@ impl OrientWorld {
         let net_h = act[1] - act[0];
         let net_v = act[2] - act[3];
         let tx = (self.tx - net_h * self.gain).clamp(-1.0, 1.0);
-        let ty = (self.ty - net_v * self.gain).clamp(-1.0, 1.0);
+        let ty = (self.ty - net_v * self.gain_y).clamp(-1.0, 1.0);
         let now = (tx * tx + ty * ty).sqrt();
         (prev - now) / self.gain
     }

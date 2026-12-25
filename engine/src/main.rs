@@ -16,6 +16,7 @@ mod circuit;
 mod life;
 mod mind;
 mod recall;
+mod spatial;
 mod rng;
 mod sensory;
 mod snapshot;
@@ -51,6 +52,7 @@ struct Args {
     memtest: bool,
     recall: bool,
     life: bool,
+    remaptest: bool,
     mind: bool,
     bench: bool,
     seed_override: Option<u64>,
@@ -87,6 +89,7 @@ fn print_usage() {
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
            --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
            --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
+           --remaptest    remapping: the memory of where something is moves with his gaze\n  \
            --snaptest     save/load round-trip is bit-for-bit identical\n  \
            --bench        realtime envelope across neuron counts\n\n\
          OPTIONS:\n  \
@@ -121,6 +124,7 @@ fn parse_args() -> Args {
         memtest: false,
         recall: false,
         life: false,
+        remaptest: false,
         mind: false,
         bench: false,
         seed_override: None,
@@ -143,6 +147,7 @@ fn parse_args() -> Args {
             "--memtest" => a.memtest = true,
             "--recall" => a.recall = true,
             "--life" => a.life = true,
+            "--remaptest" => a.remaptest = true,
             "--mind" => a.mind = true,
             "--bench" => a.bench = true,
             "--save" => a.save = it.next(),
@@ -1974,6 +1979,10 @@ fn main() {
     }
     if args.memtest {
         memtest(&gpu, &cfg);
+        return;
+    }
+    if args.remaptest {
+        spatial::remaptest(&gpu, cfg.seed);
         return;
     }
     if args.mind {

@@ -132,11 +132,15 @@ pub struct Retina {
     pub w: usize,
     pub h: usize,
     pub amp: f32,
+    /// Surround strength: current = amp·(centre − surround·mean). 1.0 is plain
+    /// local contrast; > 1 is a stronger antagonistic surround, which sharpens
+    /// a blurred blob down to its brightest pixel (where it is, not how big).
+    pub surround: f32,
 }
 
 impl Retina {
     pub fn new(w: usize, h: usize, amp: f32) -> Self {
-        Retina { w, h, amp }
+        Retina { w, h, amp, surround: 1.0 }
     }
 
     /// `img` is row-major grayscale in [0,1], length w*h. Writes w*h currents.
@@ -159,7 +163,7 @@ impl Retina {
                     }
                 }
                 let mean = sum / cnt;
-                out[y * w + x] = self.amp * (c - mean).max(0.0); // on-centre
+                out[y * w + x] = self.amp * (c - self.surround * mean).max(0.0); // on-centre
             }
         }
     }
