@@ -45,6 +45,17 @@
 //! inhibition into memory cells) and a v floor in the engine first; those are
 //! on branch `claude/receptor-synapses-03067c`. Until then the veto loses the
 //! race against the write burst and the defaults below do not pass.
+//!
+//! Last sweep on the current engine (veto + kill wired, memory -> shifter gain
+//! 0.3, feedforward veto 8): every memory holds (30/30) and no shifter fires
+//! without a move, but a move never carries the memory either: the
+//! destination never ignites, for corollary pulses of 20, 40 or 60 ms and
+//! drives of 6 to 24. Beware the scores this gives: "correct by move" of
+//! ~17% at move 2 is only the random walk stepping back onto the start cell
+//! (each move's "stuck" equals the previous move's "correct"). A stronger
+//! shifter -> memory write (w_sm 12) erases the memory instead. Every input
+//! into a memory cell shares its 120 ms decay, so a 20-60 ms hand-over can't
+//! be both fast and clean: the dead end REMAPPING.md predicts.
 
 use crate::brain::{Brain, BrainScalars, T_FS, T_RS, T_RS_MID};
 use crate::circuit::{Assembled, Circuit};
