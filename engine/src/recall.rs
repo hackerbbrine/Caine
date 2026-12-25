@@ -1101,6 +1101,26 @@ pub fn default_salience() -> SalienceParams {
 
 /// Roadmap A5: does a salience stage let the brighter (true) target win the
 /// memory write and the gaze when a dimmer distractor is shown with it?
+///
+/// Results (2026-12-24; seeds 1, 7, 42; 4000 tutor trials per arm, none with
+/// a distractor; 200 test trials per cell; 1 s delay):
+///
+/// | 0.60x distractor        | A3          | A5          | A5, stage lesioned |
+/// |-------------------------|-------------|-------------|--------------------|
+/// | map kept target, untrained | 48/42/55 | 83/83/85    | 48/42/55 (= A3)    |
+/// | map kept target, trained   | 44/45/48 | 80/78/80    | 58/39/52           |
+/// | from memory (1 s)          | 10/13/12 | 26/18/23    | 21/8/18            |
+///
+/// With no distractor nothing got worse on the map (kept 87/92/88 -> 86/92/86)
+/// or from memory (20/28/18 -> 29/20/20); visible gaze was 2-6 points lower
+/// on all three seeds (39 -> 35% mean), which is within per-cell noise but
+/// consistent. At 0.35x the arms tie. False memories 3/6/2 -> 2/5/1%.
+/// The stage mostly cures A3's "empty" failure (untrained, 0.60x: 46/38/32%
+/// empty -> 0/0/2%); captures by the distractor barely change (4/16/10 ->
+/// 9/10/4%). Visible gaze with a distractor does not improve: the reflex route
+/// bypasses the stage. 4000 trials leave the gaze readout undertrained (A3
+/// reaches ~85% from memory at 12000), so the gaze numbers are low for both
+/// arms; at 1500 trials neither arm learned the gaze at all (~2%).
 pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
     let (l0, p0) = default_params();
     let (l1, p1) = with_salience(l0, p0, default_salience());
