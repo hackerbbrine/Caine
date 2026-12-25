@@ -941,6 +941,7 @@ pub struct WriteProbe {
     pub empty: f32,   // nothing held
     pub d_share: f32, // during the cue: distractor detectors' share of target+distractor detector spikes
     pub t_hz: f32,    // during the cue: mean rate of the target direction's detectors
+    pub s_hz: f32,    // during the cue: mean rate of the target direction's salience cells (0 if no stage)
 }
 
 pub fn write_probe(rb: &mut RecallBrain, reps: usize, amp: f32, delay: u32, seed: u64) -> WriteProbe {
@@ -952,7 +953,8 @@ pub fn write_probe(rb: &mut RecallBrain, reps: usize, amp: f32, delay: u32, seed
         c[lo..lo + l.det_n].iter().sum()
     };
     let (mut kept, mut took, mut empty) = (0usize, 0usize, 0usize);
-    let (mut share, mut n_share, mut t_hz) = (0.0f32, 0usize, 0.0f32);
+    let (mut share, mut n_share, mut t_hz, mut s_hz) = (0.0f32, 0usize, 0.0f32, 0.0f32);
+    let per_dir = rb.p.sal.map_or(0, |s| s.per_dir);
     for _ in 0..reps {
         w.respawn();
         rb.set_input(Some(&w), None, false);
@@ -962,6 +964,11 @@ pub fn write_probe(rb: &mut RecallBrain, reps: usize, amp: f32, delay: u32, seed
         let want = direction_of(w.tx, w.ty, slots);
         let tc = det(&c, want, &rb.l);
         t_hz += tc as f32 / rb.l.det_n as f32 / (CUE_MS as f32 / 1000.0);
+        if per_dir > 0 {
+            let lo = rb.l.sal_base + want * per_dir;
+            let sc: u32 = c[lo..lo + per_dir].iter().sum();
+            s_hz += sc as f32 / per_dir as f32 / (CUE_MS as f32 / 1000.0);
+        }
         let dist_dir = w.distractor().map(|(x, y)| direction_of(x, y, slots));
         if let Some(dd) = dist_dir {
             if circ_dist(dd, want, slots) >= 2 {
@@ -991,6 +998,7 @@ pub fn write_probe(rb: &mut RecallBrain, reps: usize, amp: f32, delay: u32, seed
         empty: empty as f32 / n,
         d_share: if n_share > 0 { share / n_share as f32 } else { 0.0 },
         t_hz: t_hz / n,
+        s_hz: s_hz / n,
     }
 }
 
@@ -1048,10 +1056,24 @@ fn quiet_check(rb: &mut RecallBrain, reps: usize) -> (f32, f32) {
     (still as f32 / reps as f32, false_mem as f32 / reps as f32)
 }
 
-/// The salience stage's operating point (see `salience_experiment` for how it
-/// was chosen).
+/// The salience stage's operating point. How it was found (innate write probe,
+/// `salience_sweep`, 2026-12-24; untrained brains, 2 seeds x 60 trials, 1 s
+/// delay; "map kept the target" at no distractor / 0.35x / 0.60x):
+///
+/// * **A3 fails by forgetting both blobs, not by keeping the wrong one**:
+///   89 / 89 / 58%, and at 0.60x the map is *empty* 31% of the time (it held
+///   the distractor only 4%). Two driven slots push the memory's own pool over
+///   threshold, and clear-and-load then evicts both.
+/// * **The salience cells must actually fire.** At detector -> salience weight
+///   2 they reach ~16 Hz (83% at 0.60x); at 8, ~44 Hz: 88 / 91 / 85%.
+/// * Stronger inhibition (6) or drive (12) lets noise pick the winner more often
+///   (0.60x: 76-77%, more distractor captures); a tonic bias on the salience
+///   cells inhibits every detector at rest (63%); self-recurrence in the
+///   detectors (1.5) and sparing ±2 neighbours score like the default (85 / 82%).
+/// * A stronger retinal surround (1.2) starves the detectors (~5 Hz) and breaks
+///   the write everywhere (21-27%), with or without the stage.
 pub fn default_salience() -> SalienceParams {
-    SalienceParams { per_dir: 4, w_ds: 2.0, w_sd: 3.0, spare: 1, w_self: 0.0, w_top: 0.0, surround: 1.0, bias: 0.0 }
+    SalienceParams { per_dir: 4, w_ds: 8.0, w_sd: 3.0, spare: 1, w_self: 0.0, w_top: 0.0, surround: 1.0, bias: 0.0 }
 }
 
 /// Roadmap A5: does a salience stage let the brighter (true) target win the
@@ -1064,18 +1086,20 @@ pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
     println!("brains      : A3 {} neurons / A5 {} neurons (+{} salience cells)", l0.n, l1.n, l1.sal_n);
 
     let reps = 200;
-    println!("\n-- how the cue is written (innate wiring only; untrained brains; {reps} trials per row, 1 s delay) --");
+    let probe_reps = 100;
+    println!("\n-- how the cue is written (innate wiring only; untrained brains; {probe_reps} trials per row, 1 s delay) --");
     for (tag, l, p, lesion) in [("A3", l0, p0, false), ("A5", l1, p1, false), ("A5, stage lesioned", l1, p1, true)] {
         let mut rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
         rb.lesion_sal = lesion;
         for amp in [0.0f32, 0.35, 0.6] {
-            let w = write_probe(&mut rb, reps, amp, 1000, seed ^ 0x5A11 ^ amp.to_bits() as u64);
+            let w = write_probe(&mut rb, probe_reps, amp, 1000, seed ^ 0x5A11 ^ amp.to_bits() as u64);
             println!(
-                "  {tag:<18} {amp:>4.2}x  map kept target {:>3.0}%  took distractor {:>3.0}%  empty {:>3.0}%   cue: target detectors {:>3.0} Hz, distractor share {:>3.0}%",
+                "  {tag:<18} {amp:>4.2}x  map kept target {:>3.0}%  took distractor {:>3.0}%  empty {:>3.0}%   cue: target detectors {:>3.0} Hz (its salience cells {:>3.0} Hz), distractor share {:>3.0}%",
                 w.kept * 100.0,
                 w.took * 100.0,
                 w.empty * 100.0,
                 w.t_hz,
+                w.s_hz,
                 w.d_share * 100.0
             );
         }
@@ -1157,6 +1181,7 @@ mod tests {
                     acc[i].empty += w.empty;
                     acc[i].d_share += w.d_share;
                     acc[i].t_hz += w.t_hz;
+                    acc[i].s_hz += w.s_hz;
                 }
             }
             let k = seeds.len() as f32;
@@ -1164,12 +1189,13 @@ mod tests {
                 .iter()
                 .map(|w| {
                     format!(
-                        "kept {:>3.0} took {:>3.0} empty {:>3.0} share {:>3.0} hz {:>3.0}",
+                        "kept {:>3.0} took {:>3.0} empty {:>3.0} share {:>3.0} hz {:>3.0}/{:>3.0}",
                         w.kept / k * 100.0,
                         w.took / k * 100.0,
                         w.empty / k * 100.0,
                         w.d_share / k * 100.0,
-                        w.t_hz / k
+                        w.t_hz / k,
+                        w.s_hz / k
                     )
                 })
                 .collect();
