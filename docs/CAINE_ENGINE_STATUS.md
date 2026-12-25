@@ -15,18 +15,22 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | Reward-modulated STDP (three-factor learning) + Teacher | `shaders/brain.wgsl`, `brain.rs`, `teacher.rs` | `--learntest` |
 | Per-synapse plasticity mask = learning-rate gain (0 frozen, 1 normal, anything between): freeze a projection, or learn one route slower than another | `shaders/brain.wgsl`, `brain.rs` (`Brain::new_masked`) | `--snaptest`/`--teachtest` (mask=all-1 ⇒ unchanged) |
 | **Working memory**: a recurrent attractor that holds a thought after its input is gone, and can be rewritten | `memory.rs`, `main.rs` memtest | `--memtest` (39/40 seeded trials) |
-| **Memory-guided looking**: a target is flashed, hidden, and Caine looks where it *was* — the memory, not the eyes, drives the gaze (lesion it and he can't) | `recall.rs` | `--recall` |
+| **Memory-guided looking**: a target is flashed, hidden, and Caine looks where it *was* — the memory, not the eyes, drives the gaze (lesion it and he can't) | `recall.rs` | `--recall` — **PASS on seeds 1, 7, 42** (results below) |
+| **Fixation cells** (rostral superior colliculus analogue): foveal pixels drive 8 FS cells that inhibit the gaze groups and the memory slots, so in continuous time Caine stops once the target is foveated instead of overshooting | `recall.rs` (`default_params`) | `cargo test` (wiring); `--life` "no fixation" probe |
+| **Brain assembler**: a brain = named regions + projections, each projection with a learning-rate gain (→ the plasticity mask); the memory-guided brain is built with it | `circuit.rs` | `cargo test`; verified synapse-for-synapse identical to the hand-wired version before switching |
+| **Continuous life**: the composed brain left running — no trials, no resets, learning on-policy from its own moves | `life.rs` | `--life` (built; checks listed below) |
+| **Mind in the body**: the composed brain live behind the Unity body, real time, learning when Unity reports the target; autosaves every minute | `mind.rs` | `--mind` **verified with the built player** (batch mode, offscreen eye rendering) |
 | Per-neuron-type synaptic speed: fast sensorimotor cells (`tau_syn`) and slow NMDA-like memory cells (`tau_syn_slow`) in one brain | `shaders/brain.wgsl`, `brain.rs` (`T_RS_MEM`, `T_FS_MEM`) | no memory cells ⇒ every other mode bit-exact |
 | Clean wake-up: reset all activity, keep every learned weight (`Brain::clear_activity`) | `brain.rs` | `--recall` still-test |
 | Short-term synaptic depression (Tsodyks–Markram, excitatory, opt-in via `std_u`) | `shaders/brain.wgsl`, `brain.rs` | `--memtest`; off ⇒ every other mode bit-exact |
 | Composable circuits: build sub-circuits as edge lists at any offset, merge into one brain | `brain.rs` (`Connectivity::from_edges`), `memory.rs` | `cargo test` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
 | Embodied teaching: the deep-RL tutor trains Caine to orient toward (and track) a target anywhere it sees, via two-axis gaze | `world.rs`, `main.rs` embody | `--embody` |
-| Persistence: save/resume the whole brain bit-for-bit (snapshot v3; v1/v2 files still load) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
-| Unity bridge: double-buffered shared memory, protocol v3 (activity out, senses in, motor out) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — engine (20k) + built Unity player link over the mmap; tick/sim/alive/motor advance in lockstep |
+| Persistence: save/resume the whole brain bit-for-bit (snapshot v4: also saves the per-synapse learning-rate mask and the region table, so a resumed brain keeps its frozen pathways frozen; v1–v3 files still load, pre-v4 ones learning everywhere as they did) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
+| Unity bridge: double-buffered shared memory, **protocol v4** (activity out, senses in, motor out; v4 adds the gaze channel, the teacher block and the mind block) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — built Unity player + `--mind`: eye frames, fixation, memory, gaze and the teacher block all flow over the mmap |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in rng/sensory/motor/teacher/critic/snapshot/world/memory/recall | `cargo test` (28 passing) |
+| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in circuit/critic/life/memory/mind/motor/recall/rng/sensory/snapshot/teacher/world | `cargo test` (32 passing on the committed code) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -200,13 +204,125 @@ get there, and each fix is a genuine piece of neuroscience, not a fudge:
 The operating point came from a ~2,300-configuration grid search scored with the
 full protocol; see the comment on `wm_default` in `main.rs`.
 
+## Memory-guided looking: Caine looks where a target *was* (`--recall`)
+
+The oculomotor delayed-response task from primate working-memory research: a
+target is shown for 150 ms and then hidden, and Caine may only move after a
+delay, toward a place that is now empty. The brain (`recall.rs`, assembled with
+`circuit.rs`, 726 neurons) has two routes from eye to gaze:
+
+- **reflex**: retina (2 × 13×9 pixels) → four gaze groups (left/right/up/down,
+  two axis competitions), learned;
+- **memory**: retina → 12 innate direction detectors (fast synapses, a
+  threshold, so scattered noise spikes don't count) → a 12-direction memory map
+  (the `memory.rs` attractor: slow synapses, short-term depression, a shared
+  inhibitory pool) → gaze groups, learned.
+
+Plus 8 **fixation cells** (below). The tutor teaches the learned routes with
+12,000 trials (half with the target visible, half hidden 0.3–1 s before Caine
+may move; dopamine tapers to 20% over the second half). Learning-rate gains:
+memory → gaze 0.3, retina → gaze 0.5; the innate wiring is frozen (gain 0).
+A move counts as correct when it captures ≥85% of the best one-step centring.
+Pass bar: from memory (1 s) ≥ 60% and ≥ 30 points above the untrained brain,
+memory lesioned ≤ 15%, target visible ≥ 60%, stays still ≥ 90% when nothing was
+shown.
+
+**Verified on seeds 1, 7 and 42 (12,000 training trials each): PASS on all
+three.** Scores after training:
+
+| | seed 1 | seed 7 | seed 42 |
+|---|--:|--:|--:|
+| target visible | 66% | 65% | 68% |
+| from memory, 0.5 s delay | 86% | 76% | 79% |
+| from memory, 1.0 s delay | 84% | 78% | 86% |
+| from memory, 2.0 s delay | 82% | 82% | 80% |
+| **memory lesioned** (1 s) | 1% | 0% | 0% |
+| memory map holds the target's direction after 1 s | 92% | 88% | 89% |
+| nothing shown → stays still | 94% | 98% | 92% |
+| ...false memory (a slot ignites on its own) | 1% | 0% | 2% |
+| 0.35× distractor: from memory (1 s) | 80% | 76% | 84% |
+| ...map kept the true target | 90% | 91% | 88% |
+| 0.60× distractor: from memory (1 s) | 53% | 45% | 56% |
+| ...map kept the true target | 60% | 56% | 59% |
+
+What this shows: the memory, not the eyes, drives the gaze. Silence the memory
+map and memory-guided accuracy falls to 0–1%; the memory holds across 2 s with
+no loss; nothing shown means no move and almost no imagined target. Looking from
+memory is more accurate than looking at the visible target, i.e. in this brain
+the learned memory → gaze route is the stronger of the two.
+
+**Honest weakness — bright clutter.** Training never shows a distractor. A dim
+one (0.35× the target's brightness) barely matters: the memory map is
+winner-take-all and keeps the true target ~90% of the time. A bright one (0.60×)
+breaks it: the map keeps the true target only 56–60% of the time and
+memory-guided accuracy drops to 45–56%. Competition alone is not salience;
+picking the important thing out of clutter is roadmap milestone A5.
+
+### Fixation cells
+
+The pixels at the very centre of gaze (within 0.12 of it, in [-1,1]
+field-of-view units, in both eyes) have no direction; instead they drive 8 fast-spiking **fixation cells** (the
+rostral superior colliculus analogue). When the target is foveated these cells
+fire, inhibit all four gaze groups, and inhibit every memory slot — the target
+is here now, so there is nothing left to look toward. Without them, in
+continuous time the memory of where the target *was* keeps pushing Caine past
+it (overshoot). Trials never foveate the target, so the trial scores above are
+unaffected. All of this wiring is innate; the defaults (`fovea`, `w_pf`,
+`fix_bias`, `w_fg`, `w_fm`) are in `recall::default_params`.
+
+## One brain, always on (`--life`, `--mind`)
+
+**`--life`** (`life.rs`) leaves the same composed brain running: no trials,
+nothing ever reset. A target drifts, jumps every 2–5 s and is hidden for
+0.3–1 s every 1–3 s; Caine's own gaze moves every 52 ms cycle and changes what he
+sees next. Learning stays on (on-policy): each cycle the synapses that drove the
+move he actually made become eligible, and the world's verdict on that move
+(did the target get closer to the centre of gaze?) arrives as dopamine, at 20%
+strength; 20% of moves explore. It loads a `--recall` brain (or trains one
+first), lives 30 simulated minutes, then runs three no-learning probes
+(intact, memory lesioned, fixation lesioned) and the trial battery again. It
+prints four checks:
+
+- skills kept after 30 min of life — trial scores no more than 10 points below
+  where they started (from memory at 1 s, target visible), lesioned ≤ 15%,
+  stays still ≥ 90%;
+- tracks in life — on target ≥ 40% of the time the target is visible;
+- memory carries him through occlusions — when the target reappears it is
+  closer to the centre of gaze than when it vanished ≥ 20 points more often
+  than with the memory map lesioned;
+- fixation holds him on target — with the fixation cells lesioned, the share
+  of on-target cycles where he moves anyway (jitter) is ≥ 20 points higher.
+
+A verdict line says PASS only if all four hold. No `--life` results are
+recorded in this document yet.
+
+`--life --save <path>` keeps the brain after its life.
+
+**`--mind`** (`mind.rs`) is that brain live behind the Unity body over the
+bridge, in real time: every 52 ms the newest pair of eye images goes in and one
+gaze decision (one step left/right/up/down, or none) comes out; the neurons
+are laid out by region so the visualizer shows the circuit. When Unity writes
+the teacher block (where the ball really is — never shown to the brain), he
+learns online exactly as in `--life`, and the engine logs how well he is
+tracking every 5 s. Without `--load` he is a newborn (innate wiring only) and
+learns to look in his body. With `--save` the whole brain is autosaved every
+minute and at the end, so closing the player loses at most a minute of his
+life. `./run_caine.ps1 -Mind` resumes `caine_mind.bin` if it exists, else
+starts a newborn, and keeps saving to it. Verified with the built player (batch
+mode, offscreen eye rendering): eye frames, fixation, memory, gaze and the
+teacher block all flow over the bridge, and the mind dashboard showed the
+fixation cells cancelling the pending memory-guided move once the ball was
+foveated.
+
 ## The road from reflex to mind
 
 | Stage | What it means for Caine | Status |
 |---|---|---|
 | Reflex | sees target → turns toward it (orient, track, two-axis gaze) | **done** |
 | **Working memory** | holds a thought after the input is gone; can be rewritten | **done** (`--memtest`) |
-| **Object permanence** | looks where the target *was* after it's hidden — memory wired into the gaze | **done** (`--recall`) |
+| **Object permanence** | looks where the target *was* after it's hidden — memory wired into the gaze | **done** (`--recall`, PASS on 3 seeds) |
+| **One brain, always on** | the composed brain runs continuously, learns from its own moves, lives in the Unity body and persists across sessions | **built** (`--life`, `--mind`) |
+| Remapping | the memory of where something is moves with his own gaze | **in progress** (roadmap A7) |
 | Prediction | anticipates where things will be; surprise when wrong (predictive coding) | planned |
 | Intrinsic drive | explores because it wants to (curiosity from its own surprise), not only for the tutor's reward | planned |
 | Attention / salience | picks the important thing out of clutter | planned (clutter baseline measured) |
@@ -217,18 +333,31 @@ full protocol; see the comment on `wm_default` in `main.rs`.
 and built headless through the Unity CLI. `Caine/Build Scene` builds the demo
 scene from code (floating jaw + two eyes, binocular eye cameras, world props,
 neuron point cloud); `Caine/Build Player` makes a StandaloneWindows64 player.
-Runtime components: CaineBridge (v3 client), CaineMotor (6 controls → forces on a
-gravity-free Rigidbody), CaineSenseWriter (eye cams → retinas, raycast fan → sense
-vector), CaineStatus, CaineVisualizer (instanced neuron cloud). The built player
-links to a running engine over the shared-memory bridge — confirmed via Player.log.
+Runtime components: CaineBridge (v4 client), CaineSenseWriter (eye cams →
+retinas, top row first; raycast fan → sense vector), CaineGaze (turns the head
+one step per gaze decision; writes the teacher block), CaineMotor (6 controls →
+forces on a gravity-free Rigidbody), CaineTarget (a ball that drifts, jumps and
+blinks out), CainePlayer (walk in; grab/drop the ball), CaineVisualizer
+(instanced neuron cloud), CaineMindPanel (the mind dashboard, read from the
+neurons via the mind block) and CaineStatus (logs bridge + mind state to
+Player.log). The built player links to a running engine over the shared-memory
+bridge — confirmed via Player.log, including with `--mind`.
 
 ## Not done yet
 
-- **One brain**: every skill (orienting, memory, memory-guided looking) lives in
-  its own purpose-built brain. Composing them into one continuously running
-  brain wired to Unity is the next phase — see [`ROADMAP.md`](ROADMAP.md) (Phase B).
-- A real **windowed** GPU run (needs a display; `-nographics` leaves eye cameras
-  black). Everything up to the bridge is verified headless.
+- **Remapping** (roadmap A7) is in progress: a retinotopic memory map whose
+  remembered location is moved by corollary-discharge shifter cells when the
+  gaze moves.
+- Motion & prediction, salience, stereo depth (roadmap A4–A6), then the global
+  workspace, drives, long-term memory and self-model (Phases C–F) — see
+  [`ROADMAP.md`](ROADMAP.md). The composed brain holds orienting,
+  memory-guided looking and fixation; `--embody` and `--memtest` still use
+  their own purpose-built brains, and plain `cargo run` is the older 100k
+  reservoir brain.
+- `--life` results across seeds are not recorded here yet.
+- A watched **windowed** session (a person walking in, eye cameras rendered
+  on a display): `--mind` is verified with the built player in batch mode with
+  offscreen eye rendering.
 - Teaching the *full-scale* config brain (100k, random E/I) an in-world task:
   `--embody` proves the embodied tutor loop on a purpose-built orienting brain;
   scaling the same loop to the big reservoir brain is the next rung.
@@ -241,7 +370,7 @@ links to a running engine over the shared-memory bridge — confirmed via Player
 
 ```
 cd engine
-cargo test --release                        # 26 CPU unit tests (no GPU)
+cargo test --release                        # 32 CPU unit tests (no GPU)
 cargo run --release -- --help
 cargo run --release -- --reflextest         # full-stack learning demo
 cargo run --release -- --teachtest          # deep-RL tutor trains the student
@@ -250,6 +379,11 @@ cargo run --release -- --embody --save caine_eye.bin   # keep the taught brain
 cargo run --release -- --embody --load caine_eye.bin   # reload it, already competent
 cargo run --release -- --memtest            # working memory: hold a thought, rewrite it
 cargo run --release -- --recall             # memory-guided looking: Caine looks where a target WAS
+cargo run --release -- --recall --seed 7    # ...on another seed (verified: 1, 7, 42)
+cargo run --release -- --recall --save caine.bin   # keep the trained brain
+cargo run --release -- --life --load caine.bin     # leave it running: continuous life, learning on
+cargo run --release -- --mind --load caine.bin --save caine.bin   # live in the Unity body, autosaved
+cargo run --release -- --mind               # ...or a newborn (innate wiring only)
 cargo run --release -- --bench              # realtime envelope
 cargo run --release -- --ticks 300 --save brain.bin
 cargo run --release -- --load brain.bin     # resume
@@ -262,6 +396,8 @@ cargo run --release -- --load brain.bin     # resume
 ./run_caine.ps1 -Neurons 100000 # bigger brain
 ./run_caine.ps1 -Load brain.bin # resume a saved brain
 ./run_caine.ps1 -Teach          # embodied: watch Caine learn to orient
+./run_caine.ps1 -Mind           # his mind in his body: resumes caine_mind.bin, else a newborn; keeps saving to it
+./run_caine.ps1 -Mind -Brain other.bin   # a different saved mind
 ```
 
 Caine is **self-driving**: the live loop injects slow *action babbling* into the

@@ -13,7 +13,7 @@
 
 | Design-doc phase | Status |
 |---|---|
-| 0. Skeleton + shared-memory bridge | **done** — protocol v3, verified live with a built Unity player |
+| 0. Skeleton + shared-memory bridge | **done** — verified live with a built Unity player; now protocol v4 (v3 plus the gaze channel, teacher block and mind block, see B3) |
 | 1. Brain core (Izhikevich on the 9070 XT, E/I, STDP, benchmarks) | **done** — 100k neurons at 1.85× realtime |
 | 2. Senses (sense vector, cochlea, binocular retina) | **done** (encoders); stereo *depth* not extracted yet |
 | 3. Body & world (floating jaw, 6 controls, arena) | **done** as a scene; never run windowed with live eye cameras |
@@ -99,7 +99,7 @@ The integration phase. Everything after it is built *into* the living brain.
 | B1 | **Brain assembler**: compose circuits (retina, detectors, memory, gaze, motor…) into one brain from a manifest | the composed brain passes every A-test — **built** (`circuit.rs`; the A3 brain is assembled with it, plus fixation cells) |
 | B2 | **Continuous life**: no trials — senses stream in, learning happens online, nothing is reset | skills survive and improve over continuous running — **built** (`--life`) |
 | B3 | **Bridge v4**: reward/neuromodulator channel, eye (gaze) motor channels separate from body motion | **done** — gaze channel + teacher block; Caine's eyes in Unity drive his brain and it turns his head (`--mind`, verified with the built player) |
-| B4 | **The arena** (design §7): food, hazards, interactable objects, and a **player** who can walk in (first-person controller) | **partly**: the ball (drifts, jumps, hides) and a walk-in player who can grab it; food/hazards come with drives (D) |
+| B4 | **The arena** (design §7): food, hazards, interactable objects, and a **player** who can walk in (first-person controller) | **partly**: the ball (drifts, jumps, hides), four physics props (two crates, a striped circus drum, a pedestal), and a walk-in player who can grab, carry, drop and throw the ball and the props (`CaineGrabber`, not yet committed). The props are kept off Caine's eye layer for now, because his vision treats any bright blob as the target. Food and hazards come with drives (D) |
 | B5 | **A life that persists**: auto-save on exit, resume on start, never retrained from scratch | **done** — `--mind` autosaves every minute; `run_caine.ps1 -Mind` resumes the same brain file; snapshots keep the learning-rate mask and region map |
 | B6 | **Mind dashboard**: what he is looking at, holding in memory, how he "feels" — read from the brain | in the Unity UI |
 
