@@ -2,6 +2,8 @@
 // practice world. It drifts smoothly around in front of him, jumps somewhere
 // new every few seconds, and blinks out of sight for 0.3–1 s now and then
 // (while hidden it stays put, so finding it again is up to Caine's memory).
+// The player can pick it up (CaineGrabber): while held it neither moves nor
+// blinks; once let go it coasts if thrown, then glides back out to its orbit.
 
 using UnityEngine;
 
@@ -39,10 +41,64 @@ namespace Caine
             _el = Random.Range(-spreadPitch, spreadPitch);
         }
 
+        // --- the player's hand ------------------------------------------------
+        bool _held;
+        Vector3 _flyVel, _returnFrom;
+        float _flyLeft, _returnT = 1f;
+        const float ReturnTime = 0.8f;
+
+        /// <summary>True while someone is holding the ball.</summary>
+        public bool Held => _held;
+
+        /// <summary>
+        /// Pause (held = true) or resume (false) the ball's own motion and hiding.
+        /// On resume it shows itself, coasts along throwVelocity for a moment if
+        /// it was thrown, then glides back out to its wander orbit from there.
+        /// </summary>
+        public void SetHeld(bool held, Vector3 throwVelocity = default(Vector3))
+        {
+            if (_r == null) _r = GetComponentsInChildren<Renderer>();
+            _held = held;
+            _hidden = false;
+            foreach (var r in _r) r.enabled = true;
+            _flyLeft = 0f;
+            _returnT = 1f;
+            if (held) return;
+            _vaz = _vel = 0f;
+            _phaseLeft = Random.Range(1f, 3f);
+            _jumpLeft = Random.Range(2f, 5f);
+            _flyVel = throwVelocity;
+            if (throwVelocity.sqrMagnitude > 0.01f) _flyLeft = 0.7f;
+            else BeginReturn();
+        }
+
+        // Re-aim the wander at where the ball is now and glide there from here.
+        void BeginReturn()
+        {
+            var off = transform.position - _center;
+            var flat = Vector3.ProjectOnPlane(off, Vector3.up);
+            if (flat.sqrMagnitude > 1e-6f)
+            {
+                _az = Mathf.Clamp(Vector3.SignedAngle(_forward, flat, Vector3.up), -spreadYaw, spreadYaw);
+                _el = Mathf.Clamp(Mathf.Atan2(off.y, flat.magnitude) * Mathf.Rad2Deg, -spreadPitch, spreadPitch);
+            }
+            _returnFrom = transform.position;
+            _returnT = 0f;
+        }
+
         void Update()
         {
-            if (!wander) return;
+            if (!wander || _held) return;
             float dt = Time.deltaTime;
+            if (_flyLeft > 0f)
+            {
+                // thrown: coast, slowing down, then come home
+                transform.position += _flyVel * dt;
+                _flyVel *= Mathf.Exp(-dt / 0.4f);
+                _flyLeft -= dt;
+                if (_flyLeft <= 0f) BeginReturn();
+                return;
+            }
             if (!_hidden)
             {
                 // smooth drift: velocity is an OU process (degrees/s)
@@ -63,7 +119,13 @@ namespace Caine
             }
             var dir = Quaternion.AngleAxis(_az, Vector3.up) *
                       Quaternion.AngleAxis(-_el, Vector3.Cross(Vector3.up, _forward)) * _forward;
-            transform.position = _center + dir * distance;
+            var orbit = _center + dir * distance;
+            if (_returnT < 1f)
+            {
+                _returnT = Mathf.Min(1f, _returnT + dt / ReturnTime);
+                orbit = Vector3.Lerp(_returnFrom, orbit, Mathf.SmoothStep(0f, 1f, _returnT));
+            }
+            transform.position = orbit;
         }
     }
 }

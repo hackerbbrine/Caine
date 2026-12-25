@@ -7,6 +7,11 @@
 // Caine's eyes currently see only the "CaineSees" layer (the ball) against
 // black: his visual brain was raised on a single bright target, and picking a
 // target out of a cluttered scene (salience) is a later milestone.
+//
+// Loose physics props (two crates, a striped circus drum, a pedestal) sit near
+// the player's start: walk into them to push them, E to pick up, left mouse to
+// throw (CaineGrabber). They stay invisible to Caine unless
+// PropsOnCaineSeesLayer is turned on.
 
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -18,6 +23,15 @@ namespace Caine
     {
         const string ScenePath = "Assets/Caine/Scenes/Caine.unity";
         const string MatPath = "Assets/Caine/PointMat.mat";
+        const string CrateTexPath = "Assets/Caine/CrateTex.asset";
+        const string DrumTexPath = "Assets/Caine/DrumStripesTex.asset";
+
+        /// <summary>
+        /// Put the loose physics props on the "CaineSees" layer so Caine's eyes
+        /// render them. Off for now: his vision treats any bright blob as the
+        /// target, so props would confuse it until salience is in.
+        /// </summary>
+        public static bool PropsOnCaineSeesLayer = false;
 
         [MenuItem("Caine/Build Scene")]
         public static void Build()
@@ -40,7 +54,13 @@ namespace Caine
             cam.transform.rotation = Quaternion.Euler(20f, 0f, 0f);
             cam.backgroundColor = new Color(0.02f, 0.02f, 0.05f);
             cam.clearFlags = CameraClearFlags.SolidColor;
-            var player = camGo.AddComponent<CainePlayer>();
+            camGo.AddComponent<CainePlayer>();
+            // a small body so walking into props shoves them, and hands to grab with
+            var playerBody = camGo.AddComponent<Rigidbody>();
+            playerBody.isKinematic = true;
+            playerBody.useGravity = false;
+            camGo.AddComponent<SphereCollider>().radius = 0.35f;
+            camGo.AddComponent<CaineGrabber>();
             int seesLayer = EnsureLayer("CaineSees");
 
             // Floor
@@ -53,6 +73,28 @@ namespace Caine
             CreateProp("Prop_R", new Vector3(6f, 1f, 6f), new Color(0.3f, 0.5f, 0.9f));
             CreateProp("Prop_C", new Vector3(0f, 1.5f, 12f), new Color(0.4f, 0.9f, 0.4f));
             CreateProp("Prop_F", new Vector3(-3f, 1f, 16f), new Color(0.9f, 0.8f, 0.3f));
+
+            // Loose props to push, grab and throw — near the player's start,
+            // behind Caine, out of the ball's wander.
+            int propLayer = PropsOnCaineSeesLayer ? seesLayer : -1;
+            var wood = new Color(0.62f, 0.42f, 0.22f);
+            var woodDark = new Color(0.36f, 0.22f, 0.11f);
+            var crateTex = SaveTex(CrateTexPath, 16, 16, (x, y) =>
+                x < 2 || x > 13 || y < 2 || y > 13 || Mathf.Abs(x - y) <= 1
+                    ? woodDark
+                    : wood * (0.9f + 0.1f * ((y / 4) % 2)));
+            var red = new Color(0.85f, 0.1f, 0.12f);
+            var cream = new Color(0.95f, 0.92f, 0.85f);
+            var drumTex = SaveTex(DrumTexPath, 8, 1, (x, y) => x % 2 == 0 ? red : cream);
+            PhysicsProp("Crate_A", PrimitiveType.Cube, new Vector3(-2.5f, 0.5f, -6f),
+                        Vector3.one, 3f, Color.white, crateTex, propLayer);
+            PhysicsProp("Crate_B", PrimitiveType.Cube, new Vector3(-2.5f, 1.36f, -6f),
+                        Vector3.one * 0.7f, 2f, Color.white, crateTex, propLayer)
+                .transform.rotation = Quaternion.Euler(0f, 20f, 0f);
+            PhysicsProp("CircusDrum", PrimitiveType.Cylinder, new Vector3(2.5f, 0.5f, -6f),
+                        new Vector3(0.9f, 0.5f, 0.9f), 4f, Color.white, drumTex, propLayer);
+            PhysicsProp("Pedestal", PrimitiveType.Cylinder, new Vector3(0f, 0.35f, -8.5f),
+                        new Vector3(1f, 0.35f, 1f), 15f, new Color(0.85f, 0.7f, 0.3f), null, propLayer);
 
             // Caine — floating jaw with two eyes
             var caine = new GameObject("Caine");
@@ -76,6 +118,15 @@ namespace Caine
 
             var eyeL = MakeEye("EyeL_mesh", caine.transform, new Vector3(-0.35f, 0.25f, 0.2f));
             var eyeR = MakeEye("EyeR_mesh", caine.transform, new Vector3(0.35f, 0.25f, 0.2f));
+
+            // His face shows what his neurons are doing (dopamine, fixation,
+            // activity) and nothing else; neutral and still without an engine.
+            var face = caine.AddComponent<CaineExpression>();
+            face.jaw = jaw.transform;
+            face.eyeL = eyeL.transform;
+            face.eyeR = eyeR.transform;
+            face.jawHinge = jaw.transform.localPosition +
+                            new Vector3(0f, jaw.transform.localScale.y * 0.5f, -jaw.transform.localScale.z * 0.5f);
 
             // The eyes converge (toe in) on a point ~3.9 units ahead, as real eyes
             // verge on what they look at; a ball at 6 units then has the small
@@ -103,7 +154,6 @@ namespace Caine
             var mindPanel = caine.AddComponent<CaineMindPanel>();
             mindPanel.eye = sense.leftEye;
             gaze.target = ball.transform;
-            player.ball = wander;
 
             // Neuron visualizer
             var mat = new Material(Shader.Find("Caine/Points"));
@@ -134,6 +184,49 @@ namespace Caine
             go.transform.localScale = Vector3.one * 2f;
             var r = go.GetComponent<Renderer>();
             r.sharedMaterial = new Material(r.sharedMaterial) { color = c };
+        }
+
+        // A loose prop: dynamic rigidbody, smooth (interpolated) motion, and a
+        // convex mesh collider for cylinders so they stand and roll like drums.
+        static GameObject PhysicsProp(string name, PrimitiveType shape, Vector3 pos, Vector3 scale,
+                                      float mass, Color c, Texture2D tex, int layer)
+        {
+            var go = GameObject.CreatePrimitive(shape);
+            go.name = name;
+            go.transform.position = pos;
+            go.transform.localScale = scale;
+            if (shape == PrimitiveType.Cylinder)
+            {
+                Object.DestroyImmediate(go.GetComponent<Collider>());
+                var mc = go.AddComponent<MeshCollider>();
+                mc.sharedMesh = go.GetComponent<MeshFilter>().sharedMesh;
+                mc.convex = true;
+            }
+            var r = go.GetComponent<Renderer>();
+            var m = new Material(r.sharedMaterial) { color = c };
+            if (tex) m.mainTexture = tex;
+            r.sharedMaterial = m;
+            var rb = go.AddComponent<Rigidbody>();
+            rb.mass = mass;
+            rb.interpolation = RigidbodyInterpolation.Interpolate;
+            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            if (layer >= 0) go.layer = layer;
+            return go;
+        }
+
+        static Texture2D SaveTex(string path, int w, int h, System.Func<int, int, Color> px)
+        {
+            var t = new Texture2D(w, h, TextureFormat.RGBA32, false)
+            {
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Repeat,
+            };
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    t.SetPixel(x, y, px(x, y));
+            t.Apply();
+            AssetDatabase.CreateAsset(t, path);
+            return t;
         }
 
         static GameObject MakeEye(string name, Transform parent, Vector3 lp)

@@ -1,7 +1,6 @@
 // The player: walk into Caine's world (WASD + mouse, Space/Ctrl up/down,
-// Shift to run). Right-click toggles mouse capture. Press F to grab or drop
-// Caine's ball (it stops wandering while you hold it), so you can show it to
-// him, hide it behind your back, or move it around.
+// Shift to run). Right-click toggles mouse capture. Picking things up (E to
+// grab/drop, left mouse to throw) is CaineGrabber's job, on the same camera.
 
 using UnityEngine;
 
@@ -10,12 +9,9 @@ namespace Caine
     public class CainePlayer : MonoBehaviour
     {
         public float speed = 4f, runSpeed = 9f, lookSpeed = 2.5f;
-        public CaineTarget ball;
-        public float holdDistance = 2.5f;
 
         float _yaw, _pitch;
         bool _captured;
-        bool _holding;
 
         void Start()
         {
@@ -45,15 +41,6 @@ namespace Caine
             if (Input.GetKey(KeyCode.Space)) move += Vector3.up;
             if (Input.GetKey(KeyCode.LeftControl)) move -= Vector3.up;
             transform.position += move * v * Time.deltaTime;
-
-            if (ball && Input.GetKeyDown(KeyCode.F))
-            {
-                _holding = !_holding;
-                ball.wander = !_holding;
-                foreach (var r in ball.GetComponentsInChildren<Renderer>()) r.enabled = true;
-            }
-            if (ball && _holding)
-                ball.transform.position = transform.position + transform.forward * holdDistance;
         }
 
         void SetCapture(bool on)
