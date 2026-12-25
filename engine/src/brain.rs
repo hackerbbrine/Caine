@@ -31,8 +31,8 @@ struct Params {
     std_u: f32,
     std_tau_rec: f32,
     _p3: u32,
-    // receptor-based synapses: 1 = each synapse's decay is set by its PRE
-    // neuron's receptor (type 2 → slow NMDA-like, else fast); 0 = legacy
+    // receptor-based synapses: 1 = slow NMDA-like only for memory recurrence
+    // (pre type 2 → post type 2/3), every other synapse fast; 0 = legacy
     // post-type decay, bit-exact. Padded to keep the struct 16-byte aligned.
     receptor_mode: u32,
     _p4: u32,
@@ -72,11 +72,12 @@ pub struct BrainScalars {
     /// neuron whose decay is chosen by the POSTsynaptic type (`tau_syn` for
     /// types 0/1, `tau_syn_slow` for memory types 2/3) — today's exact
     /// behaviour. On: two currents per neuron, `i_fast` (AMPA/GABA-A, `tau_syn`)
-    /// and `i_slow` (NMDA, `tau_syn_slow`), and each synapse is routed by its
-    /// PREsynaptic type — memory RS cells (type 2) release onto the slow
-    /// receptor, everything else onto the fast one. So a memory cell's own
-    /// recurrent excitation is slow while its inhibition and sensory input stay
-    /// fast, and a memory cell's output reaches ordinary cells as a slow drive.
+    /// and `i_slow` (NMDA, `tau_syn_slow`). A synapse is slow only when it is
+    /// recurrence inside memory: a memory RS cell (type 2) onto a memory cell
+    /// (type 2 or 3). Everything else is fast: a memory cell's inhibition and
+    /// input, and memory's output onto ordinary cells (types 0/1 and any other
+    /// non-memory type) — so a readout downstream of memory can tell an
+    /// ignition burst from a hold.
     pub receptor_mode: bool,
 }
 
@@ -824,19 +825,25 @@ mod tests {
     use super::*;
     use crate::gpu::Gpu;
 
-    /// Four cells: memory RS (0) → plain RS (1), and memory FS (2) → memory RS
-    /// (3). Both presynaptic cells fire once at t = 0; nothing else drives the
-    /// brain (no noise, no STD, no plasticity). Returns (i_syn, i_slow) one step
-    /// after the spike and eleven steps after it.
+    /// Five cells. Presynaptic: memory RS (0) and memory FS (2). Posts:
+    ///  1 plain RS    <- 0 (+2.0)              memory output onto an ordinary cell
+    ///  3 memory RS   <- 0 (+1.0), <- 2 (-2.0)  memory recurrence + pool inhibition
+    ///  4 memory FS   <- 0 (+2.0)              memory RS driving the pool
+    /// Both presynaptic cells fire once at t = 0; nothing else drives the brain
+    /// (no noise, no STD, no plasticity). Returns (i_syn, i_slow) one step after
+    /// the spike and eleven steps after it.
     fn one_spike(receptor_mode: bool) -> [(Vec<f32>, Vec<f32>); 2] {
         let gpu = Gpu::new();
-        let types = [T_RS_MEM, T_RS, T_FS_MEM, T_RS_MEM];
-        let conn = Connectivity::from_edges(4, vec![(1, 0, 2.0), (3, 2, -2.0)]);
+        let types = [T_RS_MEM, T_RS, T_FS_MEM, T_RS_MEM, T_FS_MEM];
+        let conn = Connectivity::from_edges(
+            5,
+            vec![(1, 0, 2.0), (3, 0, 1.0), (3, 2, -2.0), (4, 0, 2.0)],
+        );
         let mut sc = BrainScalars::quiet(1.0);
         sc.receptor_mode = receptor_mode;
-        let brain = Brain::new(&gpu.device, &gpu.queue, 4, &types, &conn, sc, 7);
+        let brain = Brain::new(&gpu.device, &gpu.queue, 5, &types, &conn, sc, 7);
         let mut st = brain.read_state();
-        st.spike = vec![1, 0, 1, 0];
+        st.spike = vec![1, 0, 1, 0, 0];
         brain.restore(&st);
         brain.step_network(1);
         let s1 = brain.read_state();
@@ -850,26 +857,33 @@ mod tests {
     }
 
     #[test]
-    fn receptor_mode_routes_by_presynaptic_type() {
+    fn receptor_mode_is_slow_only_inside_memory() {
         let [(f1, s1), (f11, s11)] = one_spike(true);
         let (slow, fast) = ((-10.0f32 / 120.0).exp(), (-10.0f32 / 5.0).exp());
-        // memory RS → plain RS: lands on the slow (NMDA) current and decays slowly
-        assert_eq!((f1[1], s1[1]), (0.0, 2.0));
-        assert!(close(s11[1], 2.0 * slow), "type 2 → type 0 decays slowly: {}", s11[1]);
-        assert_eq!(f11[1], 0.0);
-        // memory FS → memory RS: fast GABA-A current even though the post is a memory cell
-        assert_eq!((f1[3], s1[3]), (-2.0, 0.0));
-        assert!(close(f11[3], -2.0 * fast), "type 3 → type 2 decays fast: {}", f11[3]);
-        assert_eq!(s11[3], 0.0);
+        // memory RS -> plain RS: memory's output stays FAST (a burst is a burst)
+        assert_eq!((f1[1], s1[1]), (2.0, 0.0));
+        assert!(close(f11[1], 2.0 * fast), "type 2 -> type 0 decays fast: {}", f11[1]);
+        assert_eq!(s11[1], 0.0);
+        // memory RS -> memory RS: NMDA-like recurrence, slow; and memory FS ->
+        // memory RS on the same cell: fast GABA-A, though the post is a memory cell
+        assert_eq!((f1[3], s1[3]), (-2.0, 1.0));
+        assert!(close(s11[3], slow), "type 2 -> type 2 decays slowly: {}", s11[3]);
+        assert!(close(f11[3], -2.0 * fast), "type 3 -> type 2 decays fast: {}", f11[3]);
+        // memory RS -> memory FS (the pool): slow
+        assert_eq!((f1[4], s1[4]), (0.0, 2.0));
+        assert!(close(s11[4], 2.0 * slow), "type 2 -> type 3 decays slowly: {}", s11[4]);
+        assert_eq!(f11[4], 0.0);
     }
 
     #[test]
     fn legacy_mode_keeps_post_type_decay() {
         let [(f1, s1), (f11, s11)] = one_spike(false);
         let (slow, fast) = ((-10.0f32 / 120.0).exp(), (-10.0f32 / 5.0).exp());
-        assert_eq!((f1[1], f1[3]), (2.0, -2.0));
+        // one current per cell, its decay chosen by the post's type
+        assert_eq!((f1[1], f1[3], f1[4]), (2.0, -1.0, 2.0));
         assert!(close(f11[1], 2.0 * fast), "plain RS post: fast decay: {}", f11[1]);
-        assert!(close(f11[3], -2.0 * slow), "memory RS post: slow decay: {}", f11[3]);
+        assert!(close(f11[3], -slow), "memory RS post: slow decay: {}", f11[3]);
+        assert!(close(f11[4], 2.0 * slow), "memory FS post: slow decay: {}", f11[4]);
         assert!(s1.iter().chain(&s11).all(|&x| x == 0.0), "no slow current when off");
     }
 }

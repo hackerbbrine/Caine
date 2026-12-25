@@ -34,7 +34,7 @@ struct Params {
     std_tau_rec: f32, // resource recovery time constant (ms)
     _p3: u32,
     // ── receptor-based synapses ──
-    receptor_mode: u32, // 1 = decay set by the PRE cell's receptor; 0 = legacy post-type decay
+    receptor_mode: u32, // 1 = NMDA only inside memory (2 -> 2/3), all else fast; 0 = legacy post-type decay
     _p4: u32,
     _p5: u32,
     _p6: u32,
@@ -65,8 +65,8 @@ struct Params {
 // with std_tau_rec. Stays exactly 1.0 when std_u = 0, so STD-off is bit-exact.
 @group(0) @binding(18) var<storage, read_write> syn_res: array<f32>;
 // Receptor mode only: the slow (NMDA-like) synaptic current, fed by memory RS
-// cells (type 2). i_syn then holds the fast (AMPA/GABA-A) current. Untouched
-// (all 0) when receptor_mode = 0.
+// cells (type 2) onto memory cells (types 2/3). i_syn then holds the fast
+// (AMPA/GABA-A) current. Untouched (all 0) when receptor_mode = 0.
 @group(0) @binding(19) var<storage, read_write> i_slow: array<f32>;
 
 // ── PRNG (xorshift32 + Box–Muller) ──────────────────────────────────────────
@@ -109,16 +109,20 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let start = post_offsets[i];
     let end = post_offsets[i + 1u];
     if (P.receptor_mode != 0u) {
-        // Receptor-based: the decay belongs to the receptor, i.e. to what the
-        // PRE cell releases. Memory RS cells (type 2) → slow NMDA-like current;
-        // everything else (RS AMPA, FS/memory-FS GABA-A) → fast current.
+        // Receptor-based: NMDA-like (slow) current only for recurrence INSIDE
+        // memory — memory RS (type 2) onto a memory cell (type 2 or 3). Every
+        // other synapse is fast (AMPA/GABA-A): inhibition and input onto memory
+        // cells, and memory's output onto ordinary cells (types 0/1, and any
+        // other non-memory type), so a readout downstream of memory sees bursts
+        // as bursts rather than smoothed into the held drive.
+        let mem_post = type_id[i] == 2u || type_id[i] == 3u;
         var acc_f = 0.0;
         var acc_s = 0.0;
         for (var s = start; s < end; s = s + 1u) {
             let pre = pre_index[s];
             if (spike[pre] == 1u) {
                 let x = weight[s] * syn_res[pre];
-                if (type_id[pre] == 2u) { acc_s += x; } else { acc_f += x; }
+                if (mem_post && type_id[pre] == 2u) { acc_s += x; } else { acc_f += x; }
             }
         }
         i_syn[i] = i_syn[i] * exp(-P.dt / P.tau_syn) + acc_f;
