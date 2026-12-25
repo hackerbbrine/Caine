@@ -296,7 +296,7 @@ pub struct RecallBrain {
     pub wiring: Assembled, // regions, connectivity and learning-rate mask
     sc: BrainScalars,
     pub lesion_fix: bool, // control: silence the fixation cells
-    pub lesion_sal: bool, // control: silence the salience stage's inhibitory cells
+    lesion_sal: bool,     // control: the salience cells' output synapses are cut (`set_salience_lesion`)
     pub l: Layout,
     pub p: RecallParams,
     retina: Retina,
@@ -410,9 +410,8 @@ impl RecallBrain {
             *v = fix_drive;
         }
         if let Some(s) = &self.p.sal {
-            let sal_drive = if self.lesion_sal { ABLATE } else { s.bias };
             for v in self.i_ext[l.sal()].iter_mut() {
-                *v = sal_drive;
+                *v = s.bias;
             }
         }
         if let Some(a) = babble {
@@ -430,6 +429,30 @@ impl RecallBrain {
             }
         }
         self.brain.set_i_ext(&self.i_ext);
+    }
+
+    /// Lesion control for the salience stage: cut every synapse the salience
+    /// cells make (their inhibition of the detectors), or put them back. The
+    /// cells keep firing but reach nothing. Silencing them with a negative
+    /// drive does not work: a synchronous detector volley (8 cells x 8) punches
+    /// through -30 (they kept ~17 Hz, enough to still protect the memory), and
+    /// a drive strong enough to stop that makes the Izhikevich integration
+    /// blow up (the cells then fire every step). The stage is innate and
+    /// frozen, so restoring writes back exactly the wired weights.
+    pub fn set_salience_lesion(&mut self, on: bool) {
+        if self.p.sal.is_none() || self.lesion_sal == on {
+            return;
+        }
+        let mut st = self.brain.read_state();
+        let conn = &self.wiring.conn;
+        let sal = self.l.sal();
+        for i in 0..conn.synapses() {
+            if sal.contains(&(conn.pre_index[i] as usize)) {
+                st.weight[i] = if on { 0.0 } else { conn.weight[i] };
+            }
+        }
+        self.brain.restore(&st);
+        self.lesion_sal = on;
     }
 
     /// A fresh start: all activity back to rest (nothing held in memory), the
@@ -1090,7 +1113,7 @@ pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
     println!("\n-- how the cue is written (innate wiring only; untrained brains; {probe_reps} trials per row, 1 s delay) --");
     for (tag, l, p, lesion) in [("A3", l0, p0, false), ("A5", l1, p1, false), ("A5, stage lesioned", l1, p1, true)] {
         let mut rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
-        rb.lesion_sal = lesion;
+        rb.set_salience_lesion(lesion);
         for amp in [0.0f32, 0.35, 0.6] {
             let w = write_probe(&mut rb, probe_reps, amp, 1000, seed ^ 0x5A11 ^ amp.to_bits() as u64);
             println!(
@@ -1118,11 +1141,11 @@ pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
         println!("  {tag:<16} nothing shown -> stays still {:.0}% (false memory {:.0}%)", still * 100.0, false_mem * 100.0);
         summary.push((tag.to_string(), rows.clone()));
         if p.sal.is_some() {
-            rb.lesion_sal = true;
+            rb.set_salience_lesion(true);
             let rows = clutter_rows(&mut rb, reps, seed ^ 0xC1A7);
             print_rows("A5, stage lesioned", &rows);
             summary.push(("A5, stage lesioned".to_string(), rows));
-            rb.lesion_sal = false;
+            rb.set_salience_lesion(false);
         }
     }
     println!("\nsummary (seed {seed:#x}, {trials} training trials per arm, {reps} test trials per cell):");
@@ -1150,6 +1173,7 @@ mod tests {
     fn salience_sweep() {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         let reps: usize = env("CAINE_REPS", "100").parse().unwrap();
+        let lesion = env("CAINE_LESION", "0") == "1";
         let delay: u32 = env("CAINE_DELAY", "300").parse().unwrap();
         let seeds: Vec<u64> = env("CAINE_SEEDS", "1,2,3").split(',').map(|x| x.trim().parse().unwrap()).collect();
         let gpu = Gpu::new();
@@ -1174,6 +1198,7 @@ mod tests {
             let mut acc = [WriteProbe::default(); 3];
             for &seed in &seeds {
                 let mut rb = RecallBrain::new(&gpu, l, p, seed ^ 0x2EC4);
+                rb.set_salience_lesion(lesion);
                 for (i, amp) in [0.0f32, 0.35, 0.6].into_iter().enumerate() {
                     let w = write_probe(&mut rb, reps, amp, delay, seed ^ 0x5A11 ^ amp.to_bits() as u64);
                     acc[i].kept += w.kept;
