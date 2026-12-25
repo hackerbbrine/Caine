@@ -32,6 +32,10 @@ namespace Caine
         public float activityPeriod = 0.25f;
 
         const float BlinkTime = 0.24f;
+        const float StaleAfter = 0.5f; // s without a new engine tick
+
+        uint _lastTick;
+        float _tickAge;
 
         CaineBridge _b;
         ActivityRecord[] _frame;
@@ -45,12 +49,49 @@ namespace Caine
 
         void Start()
         {
+            // The jaw and eyes are moved and scaled by hand every frame. If their
+            // colliders stay on them, Caine's Rigidbody gets a new compound shape
+            // (mass centre, inertia) each frame and the opening jaw is swept into
+            // whatever is near him. Keep a still copy of each at the rest pose for
+            // physics instead, and animate only the visuals.
+            FreezeCollider(jaw);
+            FreezeCollider(eyeL);
+            FreezeCollider(eyeR);
             if (jaw) { _jawPos = jaw.localPosition; _jawRot = jaw.localRotation; }
             if (eyeL) { _eyeLScale = eyeL.localScale; _eyeLRot = eyeL.localRotation; }
             if (eyeR) { _eyeRScale = eyeR.localScale; _eyeRRot = eyeR.localRotation; }
             _started = true;
             _b = new CaineBridge();
             _b.Open();
+        }
+
+        // Move part's box or sphere collider onto a still sibling at the same pose.
+        void FreezeCollider(Transform part)
+        {
+            if (!part || !part.parent || !part.GetComponentInParent<Rigidbody>()) return;
+            var col = part.GetComponent<Collider>();
+            if (!col || !col.enabled || !(col is BoxCollider || col is SphereCollider)) return;
+            var still = new GameObject(part.name + "_collider");
+            still.layer = part.gameObject.layer;
+            still.transform.SetParent(part.parent, false);
+            still.transform.localPosition = part.localPosition;
+            still.transform.localRotation = part.localRotation;
+            still.transform.localScale = part.localScale;
+            if (col is BoxCollider b)
+            {
+                var c = still.AddComponent<BoxCollider>();
+                c.center = b.center; c.size = b.size;
+            }
+            else
+            {
+                var s = (SphereCollider)col;
+                var c = still.AddComponent<SphereCollider>();
+                c.center = s.center; c.radius = s.radius;
+            }
+            var copy = still.GetComponent<Collider>();
+            copy.isTrigger = col.isTrigger;
+            copy.sharedMaterial = col.sharedMaterial;
+            col.enabled = false;
         }
 
         // Is a live engine on the other end? (Reopens the bridge at most 1/s.)
@@ -69,6 +110,7 @@ namespace Caine
             _b = new CaineBridge();
             _retry = 1f;
             _act = _actRef = -1f;
+            _tickAge = 0f;
             return false;
         }
 
@@ -76,6 +118,17 @@ namespace Caine
         {
             float dt = Time.deltaTime;
             bool live = Connected(dt);
+
+            // The mind block is rewritten every engine cycle along with the
+            // tick. If the tick stops (engine paused or stalled, or killed and
+            // not yet noticed), the last dopamine would hold the face forever:
+            // treat the block as stale and let the face settle.
+            if (live)
+            {
+                if (_b.Tick != _lastTick) { _lastTick = _b.Tick; _tickAge = 0f; }
+                else _tickAge += dt;
+                live = _tickAge < StaleAfter;
+            }
 
             float pos = 0f, neg = 0f, fix = 0f;
             if (live && _b.ReadMind(out bool fixating, out _, out _, out float dop))

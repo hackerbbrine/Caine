@@ -156,20 +156,26 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    /// Create the bridge at the path Unity opens (%TEMP%/caine_bridge.shm).
     pub fn create(neuron_count: u32, sens: SensorySizes) -> std::io::Result<Bridge> {
+        Self::create_at(&std::env::temp_dir().join("caine_bridge.shm"), neuron_count, sens)
+    }
+
+    /// Create the bridge in the file at `path` (tests use their own files, so
+    /// they never touch a live bridge).
+    pub fn create_at(path: &std::path::Path, neuron_count: u32, sens: SensorySizes) -> std::io::Result<Bridge> {
         let n = neuron_count as usize;
         let act_bytes = n * REC_SIZE;
         let sens_off = HEADER_SIZE + CONTROL_SIZE + 2 * act_bytes;
         let motor_off = sens_off + sens.bytes();
         let total = motor_off + MOTOR_BYTES;
 
-        let path = std::env::temp_dir().join("caine_bridge.shm");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
+            .open(path)?;
         file.set_len(total as u64)?;
         let mmap = unsafe { MmapMut::map_mut(&file)? };
 
@@ -361,5 +367,197 @@ impl Drop for Bridge {
         // clear alive flag on clean exit
         self.put_u32(O_FLAGS, 0);
         self.mmap.flush().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A bridge in its own temp file, never the live %TEMP%/caine_bridge.shm.
+    /// The file is removed when the guard goes (after the bridge is dropped).
+    struct TempBridge {
+        b: Option<Bridge>,
+        path: PathBuf,
+    }
+    impl TempBridge {
+        fn new(name: &str, n: u32, sens: SensorySizes) -> Self {
+            let path = std::env::temp_dir().join(format!("caine_bridge_test_{}_{name}.shm", std::process::id()));
+            assert_ne!(path.file_name().unwrap(), "caine_bridge.shm");
+            let b = Bridge::create_at(&path, n, sens).unwrap();
+            TempBridge { b: Some(b), path }
+        }
+        fn b(&mut self) -> &mut Bridge {
+            self.b.as_mut().unwrap()
+        }
+        /// Drop the bridge and read the file's bytes as Unity would see them.
+        fn close_and_read(&mut self) -> Vec<u8> {
+            self.b = None;
+            std::fs::read(&self.path).unwrap()
+        }
+    }
+    impl Drop for TempBridge {
+        fn drop(&mut self) {
+            self.b = None;
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn small() -> SensorySizes {
+        SensorySizes { sense_vec: 2, audio: 3, eye_w: 4, eye_h: 2 }
+    }
+    fn u32_at(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn bridge_protocol_offsets_match_the_unity_client() {
+        // Fixed by protocol v4 and mirrored in CaineBridge.cs.
+        assert_eq!(std::mem::size_of::<ActivityRecord>(), REC_SIZE);
+        assert_eq!(O_COMMAND, HEADER_SIZE);
+        assert_eq!(O_HEARTBEAT, 0x1C);
+        assert_eq!((O_TEACH_VALID, O_TEACH_TX, O_TEACH_TY, O_TEACH_VIS), (0x84, 0x88, 0x8C, 0x90));
+        assert_eq!(O_SENSE_SEQ, 0x94);
+        assert!(O_SENSE_SEQ + 4 <= HEADER_SIZE + CONTROL_SIZE, "control block overflows");
+        assert_eq!(O_GAZE, 52, "gaze[4] after tick + activation[6] + pressed[6]");
+        assert_eq!(O_GAZE + 4 * GAZE, 68, "gaze_tick");
+        assert_eq!(O_MIND, 72);
+        assert_eq!(MOTOR_BYTES, 88);
+
+        let n = 5u32;
+        let s = small();
+        let mut t = TempBridge::new("offsets", n, s);
+        let (sens_off, motor_off) = (t.b().sens_off, t.b().motor_off);
+        assert_eq!(sens_off, HEADER_SIZE + CONTROL_SIZE + 2 * n as usize * REC_SIZE);
+        assert_eq!(motor_off, sens_off + 4 + 4 * (2 + 3 + 2 * 8));
+        t.b().publish_gaze(&[0.0, 1.0, 0.0, 1.0]);
+        t.b().publish_mind(true, None, 12, -0.2);
+        let alive_before = t.b().get_u32(O_FLAGS);
+        let f = t.close_and_read();
+        assert_eq!(f.len(), motor_off + MOTOR_BYTES);
+        assert_eq!(u32_at(&f, O_MAGIC), MAGIC);
+        assert_eq!(u32_at(&f, O_PROTO), 4);
+        assert_eq!(u32_at(&f, O_NCOUNT), n);
+        assert_eq!(u32_at(&f, O_STRIDE), REC_SIZE as u32);
+        assert_eq!(u32_at(&f, O_SENS_OFF) as usize, sens_off);
+        assert_eq!(u32_at(&f, O_MOTOR_OFF) as usize, motor_off);
+        assert_eq!((u32_at(&f, O_SENS_EW), u32_at(&f, O_SENS_EH)), (4, 2));
+        // gaze: left, right, up, down at motor+52.., tick at +68
+        assert_eq!(f32::from_bits(u32_at(&f, motor_off + 56)), 1.0, "right");
+        assert_eq!(f32::from_bits(u32_at(&f, motor_off + 64)), 1.0, "down");
+        assert_eq!(u32_at(&f, motor_off + 68), 1, "gaze_tick");
+        // mind block at +72: fixating, memory_dir (-1 = none), dirs, dopamine
+        assert_eq!(u32_at(&f, motor_off + 72), 1);
+        assert_eq!(u32_at(&f, motor_off + 76) as i32, -1);
+        assert_eq!(u32_at(&f, motor_off + 80), 12);
+        assert_eq!(f32::from_bits(u32_at(&f, motor_off + 84)), -0.2);
+        // alive while running, cleared on a clean exit
+        assert_eq!(alive_before & FLAG_ENGINE_ALIVE, FLAG_ENGINE_ALIVE);
+        assert_eq!(u32_at(&f, O_FLAGS) & FLAG_ENGINE_ALIVE, 0);
+    }
+
+    #[test]
+    fn bridge_tutor_reading_is_consumed_once() {
+        let mut t = TempBridge::new("teacher", 1, small());
+        let b = t.b();
+        assert!(b.read_teacher().is_none(), "nothing written yet");
+        b.put_f32(O_TEACH_TX, 0.5);
+        b.put_f32(O_TEACH_TY, -0.25);
+        b.put_f32(O_TEACH_VIS, 1.0);
+        b.put_u32(O_TEACH_VALID, 1);
+        let r = b.read_teacher().expect("fresh reading");
+        assert_eq!((r.tx, r.ty, r.visible), (0.5, -0.25, true));
+        assert_eq!(b.get_u32(O_TEACH_VALID), 0, "cleared");
+        assert!(b.read_teacher().is_none(), "a stale reading is never reused");
+    }
+
+    #[test]
+    fn bridge_heartbeat_counts_and_never_reads_zero() {
+        let mut t = TempBridge::new("heartbeat", 1, small());
+        let b = t.b();
+        assert_eq!(b.get_u32(O_HEARTBEAT), 0, "0 = not kept, until the first beat");
+        b.heartbeat();
+        b.heartbeat();
+        assert_eq!(b.get_u32(O_HEARTBEAT), 2);
+        b.put_u32(O_HEARTBEAT, u32::MAX);
+        b.heartbeat();
+        assert_eq!(b.get_u32(O_HEARTBEAT), 1, "wraps past 0");
+    }
+
+    #[test]
+    fn bridge_sense_counter_skips_half_written_frames() {
+        let mut t = TempBridge::new("seq", 1, small());
+        let b = t.b();
+        let base = b.sens_off;
+        let eye_l = base + 4 + 4 * (2 + 3);
+        // a writer that never touches the counter (older Unity builds): read
+        b.put_f32(eye_l, 0.25);
+        b.put_u32(base, 1);
+        assert_eq!(b.read_senses().expect("counter 0").eye_l[0], 0.25);
+        assert_eq!(b.get_u32(base), 0, "consumed");
+        // odd: Unity is mid-write, so the frame is left for the next cycle
+        b.put_u32(O_SENSE_SEQ, 7);
+        b.put_u32(base, 1);
+        assert!(b.read_senses().is_none());
+        assert_eq!(b.get_u32(base), 1, "not consumed");
+        b.put_u32(O_SENSE_SEQ, 8);
+        assert!(b.read_senses().is_some(), "complete once even again");
+    }
+
+    /// A writer on another mapping of the file rewrites big frames as fast as
+    /// it can, each frame one value throughout; every frame the reader
+    /// accepts must be whole (no mix of two frames).
+    #[test]
+    fn bridge_sense_counter_rejects_torn_frames_under_a_racing_writer() {
+        let sens = SensorySizes { sense_vec: 1, audio: 0, eye_w: 64, eye_h: 64 };
+        let mut t = TempBridge::new("race", 1, sens);
+        let base = t.b().sens_off;
+        let floats = 1 + 2 * sens.eye();
+        let file = OpenOptions::new().read(true).write(true).open(&t.path).unwrap();
+        let mut w = unsafe { MmapMut::map_mut(&file).unwrap() };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let writer = std::thread::spawn(move || {
+            use std::sync::atomic::fence;
+            let put = |m: &mut MmapMut, off: usize, v: u32| m[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            let mut frame = 1u32;
+            while !stop_w.load(Ordering::Relaxed) {
+                let seq = u32::from_le_bytes(w[O_SENSE_SEQ..O_SENSE_SEQ + 4].try_into().unwrap()) & !1;
+                put(&mut w, O_SENSE_SEQ, seq + 1);
+                fence(Ordering::SeqCst);
+                let v = (frame as f32).to_bits();
+                for i in 0..floats {
+                    put(&mut w, base + 4 + 4 * i, v);
+                }
+                fence(Ordering::SeqCst);
+                put(&mut w, O_SENSE_SEQ, seq + 2);
+                put(&mut w, base, 1);
+                frame += 1;
+                // uneven gaps: some reads land between frames, some overlap one
+                for _ in 0..(frame % 64) * 40 {
+                    std::hint::spin_loop();
+                }
+            }
+            drop(w);
+        });
+        let (mut accepted, start) = (0u32, std::time::Instant::now());
+        while accepted < 500 && start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Some(s) = t.b().read_senses() {
+                let v = s.sense_value;
+                assert!(
+                    s.eye_l.iter().chain(s.eye_r.iter()).all(|&x| x == v),
+                    "torn frame accepted: sense {v}, eyes {}..{}",
+                    s.eye_l[0],
+                    s.eye_r[s.eye_r.len() - 1]
+                );
+                accepted += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        drop(file);
+        assert!(accepted > 0, "the reader never got a whole frame");
     }
 }

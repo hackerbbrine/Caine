@@ -33,6 +33,37 @@ namespace Caine
             Jump();
             _phaseLeft = Random.Range(1f, 3f);
             _jumpLeft = Random.Range(2f, 5f);
+            IgnoreCaine();
+        }
+
+        // The ball moves by its transform, so it must never shove Caine's body.
+        // Run again on release: CaineExpression may have added still colliders.
+        void IgnoreCaine()
+        {
+            var mine = GetComponent<Collider>();
+            if (!mine || !around) return;
+            foreach (var c in around.GetComponentsInChildren<Collider>(true))
+                if (c != mine) Physics.IgnoreCollision(mine, c);
+        }
+
+        // Move by `delta` but stop just short of the first wall or prop in the way
+        // (Caine and the ball itself don't count). Returns false on a hit.
+        bool SweepMove(Vector3 delta)
+        {
+            float dist = delta.magnitude;
+            if (dist < 1e-6f) return true;
+            var mine = GetComponent<Collider>();
+            float radius = mine ? mine.bounds.extents.magnitude * 0.5f : 0.1f;
+            var dir = delta / dist;
+            float best = dist;
+            bool hitSomething = false;
+            foreach (var h in Physics.SphereCastAll(transform.position, radius, dir, dist, ~0, QueryTriggerInteraction.Ignore))
+            {
+                if (h.collider == mine || (around && h.transform.IsChildOf(around))) continue;
+                if (h.distance < best) { best = h.distance; hitSomething = true; }
+            }
+            transform.position += dir * Mathf.Max(0f, best - 0.01f);
+            return !hitSomething;
         }
 
         void Jump()
@@ -64,6 +95,7 @@ namespace Caine
             _flyLeft = 0f;
             _returnT = 1f;
             if (held) return;
+            IgnoreCaine();
             _vaz = _vel = 0f;
             _phaseLeft = Random.Range(1f, 3f);
             _jumpLeft = Random.Range(2f, 5f);
@@ -93,10 +125,10 @@ namespace Caine
             if (_flyLeft > 0f)
             {
                 // thrown: coast, slowing down, then come home
-                transform.position += _flyVel * dt;
+                bool free = SweepMove(_flyVel * dt);
                 _flyVel *= Mathf.Exp(-dt / 0.4f);
                 _flyLeft -= dt;
-                if (_flyLeft <= 0f) BeginReturn();
+                if (!free || _flyLeft <= 0f) { _flyLeft = 0f; BeginReturn(); }
                 return;
             }
             if (!_hidden)

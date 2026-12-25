@@ -26,8 +26,9 @@ namespace Caine
         Rigidbody _rb;          // held physics object, or
         CaineTarget _ball;      // held ball (moved by hand, no physics)
         Transform _held;
-        float _dist;
+        float _dist, _ballRadius;
         bool _hadGravity;
+        CollisionDetectionMode _hadMode;
         Collider _self;
         Collider[] _heldCols;
 
@@ -39,6 +40,9 @@ namespace Caine
 
         void Update()
         {
+            // the held thing was destroyed: let go of it (restores collisions)
+            if (_heldCols != null && !_held) Release(Vector3.zero);
+
             if (Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.F))
             {
                 if (_held) Release(Vector3.zero);
@@ -50,12 +54,45 @@ namespace Caine
             }
         }
 
-        // The ball is moved here, after the player has moved this frame.
+        // The ball is moved here, after the player has moved this frame. It has
+        // no physics of its own, so its move is swept: it stops at walls, props
+        // and Caine instead of passing through them (a collider teleported into
+        // Caine's body would shove him). Stuck too far behind something, it
+        // is let go, like a physics object.
         void LateUpdate()
         {
             if (!_ball) return;
+            Vector3 from = _ball.transform.position;
+            if ((HoldPoint - from).magnitude > breakDistance) { Release(Vector3.zero); return; }
             float k = 1f - Mathf.Exp(-follow * Time.deltaTime);
-            _ball.transform.position = Vector3.Lerp(_ball.transform.position, HoldPoint, k);
+            Vector3 to = Vector3.Lerp(from, HoldPoint, k);
+            Vector3 d = to - from;
+            float len = d.magnitude;
+            if (len > 1e-5f && SweepBall(from, d / len, len, out float free))
+                to = from + d / len * free;
+            _ball.transform.position = to;
+        }
+
+        // Nearest obstacle along the ball's move (ignoring the ball itself, the
+        // player, triggers, and anything it already overlaps).
+        bool SweepBall(Vector3 from, Vector3 dir, float len, out float free)
+        {
+            free = len;
+            bool blocked = false;
+            var hits = Physics.SphereCastAll(from, _ballRadius, dir, len, ~0, QueryTriggerInteraction.Ignore);
+            foreach (var h in hits)
+            {
+                if (h.distance <= 0f || h.collider == _self || IsHeld(h.collider)) continue;
+                float f = Mathf.Max(0f, h.distance - 0.01f);
+                if (f < free) { free = f; blocked = true; }
+            }
+            return blocked;
+        }
+
+        bool IsHeld(Collider c)
+        {
+            if (_heldCols != null) foreach (var h in _heldCols) if (h == c) return true;
+            return false;
         }
 
         void FixedUpdate()
@@ -80,12 +117,17 @@ namespace Caine
                 _held = ball.transform;
                 ball.SetHeld(true);
             }
-            else if (rb && !rb.isKinematic)
+            // Caine's own body is a non-kinematic Rigidbody too, but he is not a prop
+            else if (rb && !rb.isKinematic && !rb.GetComponent<CaineGaze>() && !rb.GetComponent<CaineSenseWriter>())
             {
                 _rb = rb;
                 _held = rb.transform;
                 _hadGravity = rb.useGravity;
                 rb.useGravity = false;
+                // it is driven at up to maxFollowSpeed: sweep it so it can't
+                // tunnel through a wall (restored on release)
+                _hadMode = rb.collisionDetectionMode;
+                rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
                 rb.WakeUp();
             }
             else return;
@@ -98,6 +140,10 @@ namespace Caine
 
             _heldCols = _held.GetComponentsInChildren<Collider>();
             if (_self) foreach (var c in _heldCols) Physics.IgnoreCollision(c, _self, true);
+            _ballRadius = 0f;
+            if (_ball)
+                foreach (var c in _heldCols)
+                    if (!c.isTrigger) _ballRadius = Mathf.Max(_ballRadius, c.bounds.extents.x, c.bounds.extents.y, c.bounds.extents.z);
         }
 
         void Release(Vector3 velocity)
@@ -105,6 +151,7 @@ namespace Caine
             if (_rb)
             {
                 _rb.useGravity = _hadGravity;
+                _rb.collisionDetectionMode = _hadMode;
                 // heavy things leave the hand slower
                 _rb.linearVelocity = velocity * Mathf.Clamp(3f / _rb.mass, 0.25f, 1f);
             }
