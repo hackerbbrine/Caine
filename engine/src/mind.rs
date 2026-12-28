@@ -118,7 +118,7 @@ pub fn run(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>, max_cyc
             }
         },
         None => {
-            let (l, p) = recall::default_params();
+            let (l, p) = recall::live_params();
             let rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
             println!(
                 "brain       : newborn ({} neurons, {} synapses) — innate wiring only; he learns to look in his body",

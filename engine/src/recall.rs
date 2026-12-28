@@ -361,12 +361,57 @@ impl RecallBrain {
         )
     }
 
-    /// Resume a brain saved by `save` (same layout and parameters).
+    /// Resume a saved brain as the brain Caine lives with (`live_params`).
+    ///
+    /// The same brain resumes exactly (weights, mask and activity). A brain
+    /// saved by an older or smaller build *grows* into this one instead
+    /// (`carry_weights`): every learned synapse whose two ends still exist in
+    /// a region of the same name and size keeps its weight, and new circuits
+    /// start from their innate wiring, like development adding a new stage
+    /// to a brain that has already lived. Activity starts fresh after a growth.
     pub fn load(gpu: &Gpu, path: &str) -> std::io::Result<Self> {
+        let (l, p) = live_params();
+        Self::load_as(gpu, path, l, p)
+    }
+
+    /// `load`, into the brain built from `l`, `p`.
+    pub fn load_as(gpu: &Gpu, path: &str, l: Layout, p: RecallParams) -> std::io::Result<Self> {
         let mut snap = crate::snapshot::load(path)?;
-        let (l, p) = default_params();
         let rb = RecallBrain::new(gpu, l, p, snap.seed);
         let bad = |why: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+        let same = snap.n as usize == l.n
+            && snap.offsets == rb.wiring.conn.offsets
+            && snap.pre_index == rb.wiring.conn.pre_index
+            && (snap.regions.is_empty() || snap.regions == rb.wiring.regions);
+        if !same && !snap.regions.is_empty() {
+            let mut fresh = rb.brain.read_state();
+            let g = carry_weights(
+                &rb.wiring.regions,
+                &rb.wiring.conn.offsets,
+                &rb.wiring.conn.pre_index,
+                &snap.regions,
+                &snap.offsets,
+                &snap.pre_index,
+                &snap.state.weight,
+                &mut fresh.weight,
+            );
+            if g.carried == 0 {
+                return bad(format!(
+                    "snapshot shares no learned synapse with this engine's brain ({} regions there, none matching here)",
+                    snap.regions.len()
+                ));
+            }
+            println!(
+                "grown       : {path} -> this brain: kept {} of its {} synapses' weights; {} new synapses start innate ({} neurons -> {})",
+                g.carried,
+                snap.pre_index.len(),
+                fresh.weight.len() - g.carried,
+                snap.n,
+                l.n
+            );
+            rb.brain.restore(&fresh);
+            return Ok(rb);
+        }
         if snap.n as usize != l.n {
             return bad(format!(
                 "snapshot has {} neurons, this engine's memory-guided orienting brain has {} \
@@ -397,7 +442,61 @@ impl RecallBrain {
     pub fn synapses(&self) -> usize {
         self.wiring.conn.synapses()
     }
+}
 
+/// What `carry_weights` kept.
+#[derive(Debug, PartialEq)]
+pub struct Carried {
+    pub carried: usize, // new synapses that took an old learned weight
+}
+
+/// Grow an old brain's learned weights into a new wiring. A neuron maps
+/// across when it sits in a region with the same name and the same size in
+/// both brains (index by offset in the region); a new synapse takes the old
+/// weight when both its ends map and the old brain had that exact synapse.
+/// Everything else keeps the value already in `new_weight` (its innate init).
+/// Both connectivities are post-major CSR (`offsets` by post, `pre_index`).
+pub fn carry_weights(
+    new_regions: &[crate::circuit::Region],
+    new_offsets: &[u32],
+    new_pre: &[u32],
+    old_regions: &[crate::circuit::Region],
+    old_offsets: &[u32],
+    old_pre: &[u32],
+    old_weight: &[f32],
+    new_weight: &mut [f32],
+) -> Carried {
+    let n_new = new_offsets.len() - 1;
+    let mut to_old = vec![u32::MAX; n_new];
+    for r in new_regions {
+        if let Some(o) = old_regions.iter().find(|o| o.name == r.name && o.range.len() == r.range.len()) {
+            for (k, i) in r.range.clone().enumerate() {
+                to_old[i] = (o.range.start + k) as u32;
+            }
+        }
+    }
+    let mut carried = 0;
+    for post in 0..n_new {
+        let op = to_old[post];
+        if op == u32::MAX {
+            continue;
+        }
+        let (olo, ohi) = (old_offsets[op as usize] as usize, old_offsets[op as usize + 1] as usize);
+        for s in new_offsets[post] as usize..new_offsets[post + 1] as usize {
+            let opre = to_old[new_pre[s] as usize];
+            if opre == u32::MAX {
+                continue;
+            }
+            if let Some(k) = old_pre[olo..ohi].iter().position(|&x| x == opre) {
+                new_weight[s] = old_weight[olo + k];
+                carried += 1;
+            }
+        }
+    }
+    Carried { carried }
+}
+
+impl RecallBrain {
     /// Drive: what the eyes see (`None` = darkness), an optional babbled gaze
     /// group, and the memory map at rest — or silenced (`ablate`).
     fn set_input(&mut self, see: Option<&OrientWorld>, babble: Option<usize>, ablate: bool) {
@@ -674,6 +773,15 @@ impl RecallBrain {
 ///   to ~85%.
 /// * **Learning rates.** Memory cells fire persistently, so their synapses build
 ///   eligibility fast: their learning-rate gain is 0.3 (pixels 0.5).
+/// The brain Caine lives with (`--mind`, `--life`): the memory-guided
+/// orienting brain (A3, `default_params`) plus the A5 salience stage, so two
+/// things in view compete before one is remembered. `--recall` still trains
+/// and measures the A3 brain; a brain it saves grows into this one on load.
+pub fn live_params() -> (Layout, RecallParams) {
+    let (l, p) = default_params();
+    with_salience(l, p, default_salience())
+}
+
 pub fn default_params() -> (Layout, RecallParams) {
     let wm = WmParams {
         slots: 12,
@@ -1198,6 +1306,66 @@ pub fn salience_experiment(gpu: &Gpu, seed: u64, trials: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Growth: the A3 brain's wiring is a strict subset of the live brain's
+    /// (salience appended last), so every A3 synapse carries over and only
+    /// the salience stage's own synapses start innate.
+    #[test]
+    fn a3_brain_grows_into_the_live_brain_keeping_every_synapse() {
+        let (l0, p0) = default_params();
+        let (l1, p1) = live_params();
+        let (old, new) = (assemble(&l0, &p0), assemble(&l1, &p1));
+        assert!(l1.n > l0.n);
+        let learned: Vec<f32> = (0..old.conn.weight.len()).map(|i| 1000.0 + i as f32).collect();
+        let mut w = new.conn.weight.clone();
+        let g = carry_weights(
+            &new.regions,
+            &new.conn.offsets,
+            &new.conn.pre_index,
+            &old.regions,
+            &old.conn.offsets,
+            &old.conn.pre_index,
+            &learned,
+            &mut w,
+        );
+        assert_eq!(g.carried, old.conn.weight.len(), "every learned synapse kept");
+        let tagged = w.iter().filter(|&&x| x >= 1000.0).count();
+        assert_eq!(tagged, old.conn.weight.len());
+        // the salience stage keeps its innate weights
+        let sal = new.regions.iter().find(|r| r.name == "salience").unwrap().range.clone();
+        for post in 0..l1.n {
+            for s in new.conn.offsets[post] as usize..new.conn.offsets[post + 1] as usize {
+                let pre = new.conn.pre_index[s] as usize;
+                if sal.contains(&pre) || sal.contains(&post) {
+                    assert_eq!(w[s], new.conn.weight[s]);
+                }
+            }
+        }
+    }
+
+    /// A region that changed size doesn't map; synapses into it start innate.
+    #[test]
+    fn carry_weights_skips_resized_regions() {
+        use crate::circuit::Region;
+        // old: a(0..2) -> b(2..3); new: a(0..2) -> b(2..4) (b grew)
+        let old_r = vec![Region { name: "a".into(), range: 0..2 }, Region { name: "b".into(), range: 2..3 }];
+        let new_r = vec![Region { name: "a".into(), range: 0..2 }, Region { name: "b".into(), range: 2..4 }];
+        // old CSR (post-major): post 2 <- pre 0, 1
+        let (oo, op, ow) = (vec![0u32, 0, 0, 2], vec![0u32, 1], vec![5.0f32, 6.0]);
+        // new: posts 2, 3 <- pre 0, 1; plus a <-> a synapse post 1 <- pre 0
+        let (no, np) = (vec![0u32, 0, 1, 3, 5], vec![0u32, 0, 1, 0, 1]);
+        let mut w = vec![0.5f32; 5];
+        let g = carry_weights(&new_r, &no, &np, &old_r, &oo, &op, &ow, &mut w);
+        assert_eq!(g.carried, 0);
+        assert_eq!(w, vec![0.5; 5]);
+        // same sizes: the a -> b synapses carry, the new a -> a one doesn't exist in old
+        let new_r2 = vec![Region { name: "a".into(), range: 0..2 }, Region { name: "b".into(), range: 2..3 }];
+        let (no2, np2) = (vec![0u32, 0, 1, 3], vec![0u32, 0, 1]);
+        let mut w2 = vec![0.5f32; 3];
+        let g2 = carry_weights(&new_r2, &no2, &np2, &old_r, &oo, &op, &ow, &mut w2);
+        assert_eq!(g2.carried, 2);
+        assert_eq!(w2, vec![0.5, 5.0, 6.0]);
+    }
 
     /// Development probe for the salience stage (needs the GPU; run by hand):
     /// `CAINE_SAL="off;4,2,3,1,0,0,1,0" cargo test --release salience_sweep -- --ignored --nocapture`

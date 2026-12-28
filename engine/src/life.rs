@@ -249,7 +249,7 @@ pub fn experiment(gpu: &Gpu, seed: u64, load: Option<&str>, save: Option<&str>) 
             }
         },
         None => {
-            let (l, p) = recall::default_params();
+            let (l, p) = recall::live_params();
             let mut rb = RecallBrain::new(gpu, l, p, seed ^ 0x2EC4);
             println!("brain       : fresh; training it first with the delayed-response trials of --recall");
             recall::train(&mut rb, seed, &mut eval_rng);
