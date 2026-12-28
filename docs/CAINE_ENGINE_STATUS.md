@@ -20,17 +20,19 @@ spiking network, reward-driven learning, motor out — not a scripted agent.
 | **Brain assembler**: a brain = named regions + projections, each projection with a learning-rate gain (→ the plasticity mask); the memory-guided brain is built with it | `circuit.rs` | `cargo test`; verified synapse-for-synapse identical to the hand-wired version before switching |
 | **Continuous life**: the composed brain left running — no trials, no resets, learning on-policy from its own moves | `life.rs` | `--life` (built; checks listed below) |
 | **Mind in the body**: the composed brain live behind the Unity body, real time, learning when Unity reports the target; autosaves every minute | `mind.rs` | `--mind` **verified with the built player** (batch mode, offscreen eye rendering) |
-| Per-neuron-type synaptic speed: fast sensorimotor cells (`tau_syn`) and slow NMDA-like memory cells (`tau_syn_slow`) in one brain | `shaders/brain.wgsl`, `brain.rs` (`T_RS_MEM`, `T_FS_MEM`) | no memory cells ⇒ every other mode bit-exact |
+| Per-neuron-type synaptic speed: fast sensorimotor cells (`tau_syn`) and slow NMDA-like memory cells (`tau_syn_slow`) in one brain; type 4 (`T_RS_MID`) has medium synapses (`tau_syn_mid`, 100 ms) | `shaders/brain.wgsl`, `brain.rs` (`T_RS_MEM`, `T_FS_MEM`, `T_RS_MID`) | no memory cells ⇒ every other mode bit-exact |
+| **Receptor-typed synapses** (opt-in `BrainScalars::receptor_mode`): a synapse's speed set by what it carries, not by who receives it. Slow NMDA-like current only for recurrence inside memory (RS-mem → memory cells); everything else fast (AMPA/GABA-A), so inhibition and input reach memory cells fast and a readout downstream of memory sees bursts as bursts | `shaders/brain.wgsl`, `brain.rs`, `wmreceptor.rs` | `cargo test` (routing per pre/post type); `--wmreceptor` (5 seeds: rewrites in 35 ms vs 50 ms, but an old slot can come back after the write); off ⇒ legacy bit-exact |
 | Clean wake-up: reset all activity, keep every learned weight (`Brain::clear_activity`) | `brain.rs` | `--recall` still-test |
 | Short-term synaptic depression (Tsodyks–Markram, excitatory, opt-in via `std_u`) | `shaders/brain.wgsl`, `brain.rs` | `--memtest`; off ⇒ every other mode bit-exact |
 | Composable circuits: build sub-circuits as edge lists at any offset, merge into one brain | `brain.rs` (`Connectivity::from_edges`), `memory.rs` | `cargo test` |
 | Full sensorimotor loop learns a reflex (see a side → move that way) | `main.rs` reflextest | `--reflextest` |
 | Embodied teaching: the deep-RL tutor trains Caine to orient toward (and track) a target anywhere it sees, via two-axis gaze | `world.rs`, `main.rs` embody | `--embody` |
-| Persistence: save/resume the whole brain bit-for-bit (snapshot v4: also saves the per-synapse learning-rate mask and the region table, so a resumed brain keeps its frozen pathways frozen; v1–v3 files still load, pre-v4 ones learning everywhere as they did) | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` |
-| Unity bridge: double-buffered shared memory, **protocol v4** (activity out, senses in, motor out; v4 adds the gaze channel, the teacher block and the mind block) | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** — built Unity player + `--mind`: eye frames, fixation, memory, gaze and the teacher block all flow over the mmap |
+| Persistence: save/resume the whole brain bit-for-bit (snapshot v5: also saves the per-synapse learning-rate mask and the region table, so a resumed brain keeps its frozen pathways frozen; v1–v4 files still load). Saves are atomic (write `.tmp`, keep the previous file as `.bak`, rename), and a damaged or cut-short file is refused with an error instead of crashing | `snapshot.rs`, `brain.rs` | `--snaptest`, `cargo test` (a real file cut at every byte is rejected) |
+| Unity bridge: double-buffered shared memory, **protocol v5** (activity out, senses in, motor out; v4 added the gaze channel, the teacher block and the mind block; v5 appends the **interior block**: energy, pain, last meal, meal/startle counts, hazard). An engine heartbeat lets Unity spot a dead engine; a sense sequence counter stops torn eye frames; a quit command lets `--mind` save before exit | `bridge.rs`, `unity/.../CaineBridge.cs` | **verified live** 2026-12-28 — rebuilt player + `--mind`: protocol v5 opens, ~95 eye frames per 96 cycles, tutor + dopamine flow, the body block reports, zero exceptions; `cargo test` (offsets, heartbeat, a real writer/reader race) |
+| **Salience** (A5, opt-in): per direction, 4 fast inhibitory cells driven by that direction's detectors inhibit the detectors of every direction more than one step away (long-range competition, as in the superior colliculus); innate and frozen | `recall.rs` (`SalienceParams`) | `--salience` (3 seeds, below); lesion = cut its synapses ⇒ exactly the A3 brain |
 | Unity body: compiling Unity 6 project, built via CLI (scene-builder + player-builder) | `unity/Assets/Caine/**` | **built & runs** — see `UNITY_INTEGRATION.md` |
 | Parallel connectivity builder (deterministic, per-pre seeded) | `brain.rs` | `--bench` build times |
-| CPU unit tests for the non-GPU logic | `#[cfg(test)]` in circuit/critic/life/memory/mind/motor/recall/rng/sensory/snapshot/teacher/world | `cargo test` (32 passing on the committed code) |
+| Unit tests (CPU, plus a few tiny GPU ones) | `#[cfg(test)]` in bridge/brain/circuit/critic/life/memory/mind/motor/recall/rng/sensory/snapshot/spatial/teacher/world | `cargo test` (49 passing, 1 ignored, 2026-12-28) |
 
 Live loop runs the full pipeline (senses → brain → motor, streamed to the bridge)
 at ~58–60 Hz on 100k neurons. `engine --help` lists every mode and option.
@@ -270,6 +272,26 @@ it (overshoot). Trials never foveate the target, so the trial scores above are
 unaffected. All of this wiring is innate; the defaults (`fovea`, `w_pf`,
 `fix_bias`, `w_fg`, `w_fm`) are in `recall::default_params`.
 
+## Salience: the right blob wins (`--salience`, A5, 2026-12-25)
+
+A3's weak spot was a second blob: two blobs pushed the memory's own inhibition
+over threshold and wiped both, leaving the map empty 32–46% of the time. The
+salience stage makes the detectors compete *before* the memory is written.
+Same training budget for both arms (4000 trials, no distractor in training),
+200 test trials per cell, distractor at 0.60× the target's contrast:
+
+| seeds 1 / 7 / 42 | A3 | A5 | A5, stage lesioned |
+|---|---|---|---|
+| map kept the target, untrained | 48 / 42 / 55 | 83 / 83 / 85 | 48 / 42 / 55 |
+| map kept the target, trained | 44 / 45 / 48 | 80 / 78 / 80 | 58 / 39 / 52 |
+| from memory (1 s) | 10 / 13 / 12 | 26 / 18 / 23 | 21 / 8 / 18 |
+
+With no distractor the map is no worse (86–92%). Gaze accuracy is low for
+both arms only because 4000 trials undertrain it (A3 reaches ~85% at
+12 000). Still open: the reflex route from the pixels bypasses the stage, so
+*visible* gaze with a distractor doesn't improve yet, and 8–10% of trials still
+end with the distractor captured. Logs: shared notes `a5-logs/`.
+
 ## One brain, always on (`--life`, `--mind`)
 
 **`--life`** (`life.rs`) leaves the same composed brain running: no trials,
@@ -322,10 +344,11 @@ foveated.
 | **Working memory** | holds a thought after the input is gone; can be rewritten | **done** (`--memtest`) |
 | **Object permanence** | looks where the target *was* after it's hidden — memory wired into the gaze | **done** (`--recall`, PASS on 3 seeds) |
 | **One brain, always on** | the composed brain runs continuously, learns from its own moves, lives in the Unity body and persists across sessions | **built** (`--life`, `--mind`) |
-| Remapping | the memory of where something is moves with his own gaze | **in progress** (roadmap A7) |
+| Remapping | the memory of where something is moves with his own gaze | **in progress** (A7): writes and single remaps work; fast move sequences fail on both engine modes; next design = sliding bump |
 | Prediction | anticipates where things will be; surprise when wrong (predictive coding) | planned |
 | Intrinsic drive | explores because it wants to (curiosity from its own surprise), not only for the tutor's reward | planned |
-| Attention / salience | picks the important thing out of clutter | planned (clutter baseline measured) |
+| Attention / salience | picks the important thing out of clutter | **stage built** (A5): against a 0.60× distractor the memory keeps the true target 78–80% vs 44–48% (3 seeds); not yet on in the live brain |
+| Body & interior | hunger, food, pain from a hazard, sent to the brain as interoception | **body built** (B4 arena, bridge v5); the drive circuit that uses it is Phase D |
 
 ## Unity body (done 2026-12-05)
 
@@ -340,14 +363,24 @@ forces on a gravity-free Rigidbody), CaineTarget (a ball that drifts, jumps and
 blinks out), CainePlayer (walk in; grab/drop the ball), CaineVisualizer
 (instanced neuron cloud), CaineMindPanel (the mind dashboard, read from the
 neurons via the mind block) and CaineStatus (logs bridge + mind state to
-Player.log). The built player links to a running engine over the shared-memory
+Player.log). Added 2026-12-28: CaineGrabber (the player picks up, carries and
+throws the ball and four physics props), CaineExpression (his face: jaw, squint
+and blinks driven only by dopamine and activity from the mind block), and the
+B4 arena: CaineInterior (energy, pain, startle → bridge v5 interior block),
+CaineFood/CaineFoodSpawner, CaineEating (eat by holding food in view ~1 s) and
+CaineHazard (an electric column that hurts to near or face). The built player links to a running engine over the shared-memory
 bridge — confirmed via Player.log, including with `--mind`.
 
 ## Not done yet
 
-- **Remapping** (roadmap A7) is in progress: a retinotopic memory map whose
-  remembered location is moved by corollary-discharge shifter cells when the
-  gaze moves.
+- **Remapping** (roadmap A7) is in progress: a retinotopic memory map
+  (`spatial.rs`, `--remaptest`). Writes land on one cell and single remaps are
+  97–100% right, but every corollary-discharge *shifter* design fails on fast
+  move sequences, on both engine modes: a destination lit from silence can't
+  cleanly evict a source whose slow recurrence outlasts any fast kill. The
+  full record is at the top of `spatial.rs` and in
+  [`research/REMAPPING.md`](research/REMAPPING.md); the next design is the
+  neighbour-coupled sliding bump (design 2).
 - Motion & prediction, salience, stereo depth (roadmap A4–A6), then the global
   workspace, drives, long-term memory and self-model (Phases C–F) — see
   [`ROADMAP.md`](ROADMAP.md). The composed brain holds orienting,
