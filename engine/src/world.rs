@@ -81,6 +81,11 @@ impl OrientWorld {
         self.place_distractor();
     }
 
+    /// Where the distractor is (offset from gaze centre), if there is one.
+    pub fn distractor(&self) -> Option<(f32, f32)> {
+        if self.d_amp > 0.0 { Some((self.dx, self.dy)) } else { None }
+    }
+
     /// Put the distractor somewhere off-centre and clearly separated from the
     /// true target, so "look at the target" and "look at the distractor" are
     /// genuinely different gaze moves.

@@ -53,6 +53,8 @@ struct Args {
     memtest: bool,
     wmreceptor: bool,
     recall: bool,
+    salience: bool,
+    trials: Option<usize>,
     life: bool,
     remaptest: bool,
     mind: bool,
@@ -90,6 +92,7 @@ fn print_usage() {
            --memtest      working memory: a recurrent attractor holds a thought\n  \
            --wmreceptor   working memory with receptor-based synapses vs legacy (switch speed, stability)\n  \
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
+           --salience     A5 salience: a priority stage lets the brighter target win the memory and the gaze (--trials n, default 4000)\n  \
            --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
            --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
            --remaptest    remapping: the memory of where something is moves with his gaze\n  \
@@ -127,6 +130,8 @@ fn parse_args() -> Args {
         memtest: false,
         wmreceptor: false,
         recall: false,
+        salience: false,
+        trials: None,
         life: false,
         remaptest: false,
         mind: false,
@@ -151,6 +156,8 @@ fn parse_args() -> Args {
             "--memtest" => a.memtest = true,
             "--wmreceptor" => a.wmreceptor = true,
             "--recall" => a.recall = true,
+            "--salience" => a.salience = true,
+            "--trials" => a.trials = it.next().and_then(|s| s.parse().ok()),
             "--life" => a.life = true,
             "--remaptest" => a.remaptest = true,
             "--mind" => a.mind = true,
@@ -2016,6 +2023,10 @@ fn main() {
     }
     if args.recall {
         recall::experiment(&gpu, cfg.seed, args.save.as_deref());
+        return;
+    }
+    if args.salience {
+        recall::salience_experiment(&gpu, cfg.seed, args.trials.unwrap_or(4000));
         return;
     }
     if args.bench {
