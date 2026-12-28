@@ -177,6 +177,7 @@ pub struct SpatialParams {
     pub w_km: f32,       // kill K(c) -| slot c: the source lets go (push-pull)
     pub w_wv: f32,       // feedforward veto: whatever writes cell c (its detectors, a shifter into it) -> V(c)
     pub shift_mid: bool, // shifters on medium (T_RS_MID) synapses instead of fast ones
+    pub receptor: bool,  // receptor-typed synapses: slow only for memory -> memory recurrence
     pub out_n: usize,
     pub k_inh: usize,
     pub w_mg0: f32,      // initial memory -> gaze weight (learned)
@@ -232,6 +233,7 @@ pub fn default_params() -> SpatialParams {
         w_km: 10.0,
         w_wv: 3.0,
         shift_mid: false,
+        receptor: false,
         out_n: 24,
         k_inh: 10,
         w_mg0: 0.1,
@@ -415,6 +417,7 @@ impl SpatialBrain {
             syn_scale: 1.0,
             tau_syn: 5.0,
             tau_syn_slow: p.tau_mem,
+            receptor_mode: p.receptor,
             tau_ou: 5.0,
             bg_mu: 0.0,
             bg_sigma: 1.0,
@@ -677,7 +680,7 @@ pub fn remapcal(gpu: &Gpu, seed: u64) {
     for &w_km in &list("CAINE_KM", base.w_km) {
     for &w_wv in &list("CAINE_WV", base.w_wv) {
         let shift_n = shift_n as usize;
-        let p = SpatialParams { shift_mid: std::env::var("CAINE_SHIFT_MID").is_ok(), w_wv, w_mv, w_vs, w_sk, w_km, w_sls, w_lss, w_ls, cd_gate, tau_mem, std_u, std_rec, shift_n, pix_bias, surround, retina_amp, w_pd, w_ms, shift_bias, cd_drive, w_sm, w_dm, w_di, w_id, det_bias, wm: WmParams { w_inh, w_me, w_rec, i_rest, ..base.wm }, ..base };
+        let p = SpatialParams { receptor: std::env::var("CAINE_RECEPTOR").is_ok(), shift_mid: std::env::var("CAINE_SHIFT_MID").is_ok(), w_wv, w_mv, w_vs, w_sk, w_km, w_sls, w_lss, w_ls, cd_gate, tau_mem, std_u, std_rec, shift_n, pix_bias, surround, retina_amp, w_pd, w_ms, shift_bias, cd_drive, w_sm, w_dm, w_di, w_id, det_bias, wm: WmParams { w_inh, w_me, w_rec, i_rest, ..base.wm }, ..base };
         let mut sb = SpatialBrain::new(gpu, map.clone(), p, seed ^ 0x5A7);
         sb.lesion_shift = std::env::var("CAINE_LESION").is_ok();
         let mut rng = Rng::new(seed ^ 0x2E3A);

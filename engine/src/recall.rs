@@ -265,6 +265,7 @@ impl RecallBrain {
             w_max: p.w_max,
             std_u: 0.3, // short-term depression on memory cells
             std_tau_rec: 300.0,
+            receptor_mode: false,
         };
         let brain = Brain::new_masked(
             &gpu.device,

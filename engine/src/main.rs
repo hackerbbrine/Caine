@@ -19,6 +19,7 @@ mod recall;
 mod spatial;
 mod rng;
 mod sensory;
+mod wmreceptor;
 mod snapshot;
 mod teacher;
 mod world;
@@ -50,6 +51,7 @@ struct Args {
     teachtest: bool,
     embody: bool,
     memtest: bool,
+    wmreceptor: bool,
     recall: bool,
     life: bool,
     remaptest: bool,
@@ -86,6 +88,7 @@ fn print_usage() {
            --teachtest    deep-RL Teacher (actor-critic) trains the student\n  \
            --embody       embodied: tutor teaches Caine to orient to a target\n  \
            --memtest      working memory: a recurrent attractor holds a thought\n  \
+           --wmreceptor   working memory with receptor-based synapses vs legacy (switch speed, stability)\n  \
            --recall       memory-guided orienting: Caine looks where a target WAS\n  \
            --life         continuous life: the same brain left running, learning (--load a --recall brain)\n  \
            --mind         live in the Unity body: the composed brain drives his gaze (--load it)\n  \
@@ -122,6 +125,7 @@ fn parse_args() -> Args {
         teachtest: false,
         embody: false,
         memtest: false,
+        wmreceptor: false,
         recall: false,
         life: false,
         remaptest: false,
@@ -145,6 +149,7 @@ fn parse_args() -> Args {
             "--teachtest" => a.teachtest = true,
             "--embody" => a.embody = true,
             "--memtest" => a.memtest = true,
+            "--wmreceptor" => a.wmreceptor = true,
             "--recall" => a.recall = true,
             "--life" => a.life = true,
             "--remaptest" => a.remaptest = true,
@@ -580,6 +585,7 @@ fn learntest(gpu: &Gpu, cfg: &Config) {
         lr: 0.03,     //   decides potentiation vs depression (avoids sign flips)
         w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x1EA2);
 
@@ -839,6 +845,7 @@ fn reflextest(gpu: &Gpu, cfg: &Config) {
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x5EE);
 
@@ -994,6 +1001,7 @@ fn teachtest(gpu: &Gpu, cfg: &Config) {
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, cfg.seed ^ 0x7EAC);
 
@@ -1198,6 +1206,7 @@ fn embody(gpu: &Gpu, cfg: &Config, headless: bool, save: Option<&str>, load: Opt
         tau_pre: 20.0, tau_post: 20.0, tau_elig: 200.0,
         a_plus: 1.0, a_minus: 0.0, lr: 0.03, w_max: 4.0,
         std_u: 0.0, std_tau_rec: 200.0, tau_syn_slow: 120.0, // no memory cells
+        receptor_mode: false,
     };
     let brain_seed = cfg.seed ^ 0xE_B0D;
     let brain = Brain::new(&gpu.device, &gpu.queue, n, &type_id, &conn, sc, brain_seed);
@@ -1758,6 +1767,7 @@ fn wm_trial(gpu: &Gpu, seed: u64, p: &memory::WmParams, wb: &WmBrain, verbose: b
         // holds at a sane rate instead of running away to firing every step
         std_u: wb.std_u,
         std_tau_rec: wb.std_tau_rec,
+        receptor_mode: false,
     };
     let brain = Brain::new(&gpu.device, &gpu.queue, n as u32, &type_id, &conn, sc, seed);
     let mut i_ext = vec![0.0f32; n];
@@ -1983,6 +1993,17 @@ fn main() {
     }
     if args.remaptest {
         spatial::remaptest(&gpu, cfg.seed);
+        return;
+    }
+    if args.wmreceptor {
+        let (p, wb) = wm_default();
+        let syn = wmreceptor::Synapses {
+            tau_slow: wb.tau_syn,
+            bg_sigma: wb.bg_sigma,
+            std_u: wb.std_u,
+            std_tau_rec: wb.std_tau_rec,
+        };
+        wmreceptor::run(&gpu, cfg.seed, p, syn);
         return;
     }
     if args.mind {
