@@ -56,6 +56,18 @@
 //! shifter -> memory write (w_sm 12) erases the memory instead. Every input
 //! into a memory cell shares its 120 ms decay, so a 20-60 ms hand-over can't
 //! be both fast and clean: the dead end REMAPPING.md predicts.
+//!
+//! With receptor-typed synapses (`receptor: true`; merged 2026-12-28) inputs
+//! into memory cells are fast, so the write needs w_dm ~15-36 (vs 1.5) and
+//! then every memory holds again (30/30). Moves still don't carry it: with
+//! kill cells the source returns once the 20 ms kill ends (its slow NMDA-like
+//! recurrence outlasts any fast inhibition, the same "old slot comes back"
+//! the receptor branch measured); without them (newest write wins, w_inh
+//! 4-12, w_sm 12-24) the best run is 7-23% correct per move with 3-4/20
+//! false memories. Every shifter variant has now failed on both engines.
+//! Next: REMAPPING.md design 2 (neighbour-coupled sliding bump, nothing
+//! re-ignites from silence), or a slow inhibitory channel (GABA-B-like) so a
+//! kill can outlast the recurrence.
 
 use crate::brain::{Brain, BrainScalars, T_FS, T_RS, T_RS_MID};
 use crate::circuit::{Assembled, Circuit};
@@ -615,7 +627,16 @@ pub fn remapcal(gpu: &Gpu, seed: u64) {
     if std::env::var("CAINE_PROBE").is_ok() {
         // the synaptic drive a source cell puts on its shifters (w_ms = 1):
         // peak while being written vs. steady while held
-        let p = SpatialParams { w_ms: 1.0, shift_bias: -60.0, w_sls: 0.0, w_dm: std::env::var("CAINE_DM").ok().and_then(|v| v.parse().ok()).unwrap_or(base.w_dm), ..base };
+        let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let p = SpatialParams {
+            w_ms: 1.0,
+            shift_bias: -60.0,
+            w_sls: 0.0,
+            w_dm: envf("CAINE_DM", base.w_dm),
+            receptor: std::env::var("CAINE_RECEPTOR").is_ok(),
+            wm: WmParams { w_inh: envf("CAINE_WINH", base.wm.w_inh), ..base.wm },
+            ..base
+        };
         let mut sb = SpatialBrain::new(gpu, map.clone(), p, seed ^ 0x5A7);
         let mut world = OrientWorld::with_mode(map.ew, map.eh, seed ^ 0x77, true);
         for cell in [map.cell_at(9, 2).unwrap(), map.cell_at(2, 6).unwrap()] {
@@ -795,7 +816,7 @@ pub fn remapcal(gpu: &Gpu, seed: u64) {
         let hz = |c: u32, ms: f32| c as f32 / n_sh / (ms / 1000.0);
         let pct = |a: usize| (100.0 * a as f32 / held_n.max(1) as f32).round() as i32;
         println!(
-            "wv {w_wv:.1} mv {w_mv:.2} vs {w_vs:.0} sk {w_sk:.1} km {w_km:.0} sls {w_sls:.1} lss {w_lss:.0} ls {w_ls:.0} gate {cd_gate:.0} ms {w_ms:.2} sb {shift_bias:.0} tmem {tau_mem:.0} u {std_u:.2} rec {std_rec:.0} cd {cd_drive:.0} false {false_mem}/20 rest {i_rest:.1} sm {w_sm:.0} rms {remap_ms} n {}: held {held_n:>2}/{reps} | leak write {:.2} hold {:.2} Hz | spikes/move {:.1} after {:.1} | correct by move {:?} stuck {:?}",
+            "dm {w_dm:.1} inh {w_inh:.1} wv {w_wv:.1} mv {w_mv:.2} vs {w_vs:.0} sk {w_sk:.1} km {w_km:.0} sls {w_sls:.1} lss {w_lss:.0} ls {w_ls:.0} gate {cd_gate:.0} ms {w_ms:.2} sb {shift_bias:.0} tmem {tau_mem:.0} u {std_u:.2} rec {std_rec:.0} cd {cd_drive:.0} false {false_mem}/20 rest {i_rest:.1} sm {w_sm:.0} rms {remap_ms} n {}: held {held_n:>2}/{reps} | leak write {:.2} hold {:.2} Hz | spikes/move {:.1} after {:.1} | correct by move {:?} stuck {:?}",
             p.shift_n,
             hz(wleak, reps as f32 * (CUE_MS + 150) as f32),
             hz(hleak, held_n.max(1) as f32 * ACTION_MS as f32),
